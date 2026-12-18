@@ -7,7 +7,7 @@ import subprocess
 import presence
 import vision
 
-FEATURE_VERSION = 3
+FEATURE_VERSION = 4
 FPS = 8
 WIDTH, HEIGHT = 192, 108
 
@@ -260,25 +260,99 @@ def protect_active_end(end, movement, spread, audio, pauses, fps, close, post, t
     return min(close / fps, max(end, next_pause / fps + post))
 
 
-def remove_clear_pauses(candidates, pauses, audio, movement, fps, pre, post):
-    """Recover long, quiet gaps even inside a merged group of rallies."""
-    gaps = []
+def recovery_spans(features, pauses, movement, audio, fps):
+    """Link settled court pauses to straight walking that precedes the next serve."""
+    walking = features.get('walking_players')
+    reactive = features.get('reactive_players')
+    tracked = features.get('tracked_players')
+    if not walking or not reactive or not tracked:
+        return [(first, last, False) for first, last in pauses]
+    walking = smooth(walking, fps // 2)
+    reactive = smooth(reactive, fps // 2)
+    tracked = smooth(tracked, fps // 2)
+    returning = [walks >= 1.0 and reactions <= .30 and reliable >= 1.5 and .35 <= level <= 1.5 and audio[i] < 3.2
+                 for i, (walks, reactions, reliable, level) in enumerate(zip(walking, reactive, tracked, movement))]
+    walks = [(first, last) for first, last in runs(returning, fps // 2)
+             if (last - first + 1) / fps >= 1.5 and max(audio[first:last + 1]) < 3.2]
+    recovery = []
     for first, last in pauses:
-        begin, end = first / fps + post, (last + 1) / fps - pre
-        if end - begin < .75:
+        start = first
+        for walk_start, walk_end in walks:
+            if walk_start >= first:
+                break
+            if walk_end >= first - 2 * fps and max(audio[walk_start:first + 1]) < 3.2:
+                between = slice(walk_end + 1, first + 1)
+                if statistics.mean(reactive[between] or [0]) <= .55 and max(movement[between] or [0]) < 1.45:
+                    start = min(start, walk_start)
+        has_walk = start < first
+        if recovery:
+            previous = recovery[-1]
+            gap = start - previous[1] - 1
+            between = slice(previous[1] + 1, start)
+            # Walking between two calm intervals can be retrieval or resetting
+            # positions rather than another short rally.
+            if (has_walk and 0 < gap <= fps * 3 and max(audio[between], default=0) < 3.2 and
+                    statistics.mean(reactive[between] or [0]) <= .45 and
+                    statistics.mean(walking[between] or [0]) >= .55 and max(movement[between], default=0) < 1.45):
+                previous[1] = last
+                previous[2] = True
+                continue
+            if gap <= 0:
+                previous[1] = max(previous[1], last)
+                previous[2] = previous[2] or has_walk
+                continue
+        recovery.append([start, last, has_walk])
+    return recovery
+
+
+def independent_exchanges(first, last, primary, fps):
+    """Check that a short pause lies between distinct activity bouts."""
+    return any(left[1] < first + fps // 4 and right[0] > last - fps // 4 and
+               first - left[1] <= fps * 3 and right[0] - last <= fps * 3
+               for left, right in zip(primary, primary[1:]))
+
+
+def split_recoveries(candidates, recovery, primary, movement, audio, fps, pre, post):
+    """Keep separate rounds even when their requested buffers would overlap."""
+    gaps = []
+    for first, last, has_walk in recovery:
+        length = (last - first + 1) / fps
+        definite = has_walk or length >= pre + post + .75
+        distinct = length >= 1.5 and independent_exchanges(first, last, primary, fps)
+        if not definite and not distinct:
             continue
-        if any(audio[i] >= 2.4 and movement[i] > .35
-               for i in range(max(0, round(begin * fps)), min(len(audio), round(end * fps)))):
+        if length < 1.25:
             continue
-        gaps.append((begin, end))
+        # Preserve a short removable pause; shorten only buffer time that lies
+        # inside the verified between-round interval.
+        buffer = min(pre + post, max(0, length - min(.75, length * .40)))
+        factor = buffer / (pre + post) if pre + post else 0
+        begin = first / fps + post * factor
+        end = (last + 1) / fps - pre * factor
+        impact_threshold = 3.2 if has_walk else 2.4
+        movement_threshold = .45 if has_walk else .35
+        if any(audio[i] >= impact_threshold and movement[i] > movement_threshold for i in range(
+                max(0, round(begin * fps)), min(len(audio), round(end * fps)))):
+            continue
+        gaps.append((begin, end, has_walk))
     result = []
     for begin, end in candidates:
         cursor = begin
-        for gap_start, gap_end in gaps:
+        for gap_start, gap_end, has_walk in gaps:
+            if gap_end <= cursor or gap_start >= end:
+                continue
             if cursor + .8 <= gap_start and gap_end <= end - .8:
                 result.append((cursor, gap_start))
                 cursor = gap_end
-        result.append((cursor, end))
+            elif has_walk and cursor + .8 <= gap_start < end <= gap_end:
+                end = gap_start
+            elif has_walk and gap_start <= cursor < gap_end <= end - .8:
+                cursor = gap_end
+            elif has_walk and gap_start <= cursor and end <= gap_end:
+                cursor = end
+                break
+        if end - cursor >= .8:
+            result.append((cursor, end))
     return result
 
 
@@ -342,5 +416,6 @@ def detect(features, duration, sensitivity=.75, pre=1.25, post=1.0):
     # Preserve continuous exchanges when two sets of evidence leave only a
     # very short hole, including momentary stillness between shots.
     merged = merge_ranges(candidates, 1.0 + sensitivity * .35)
-    separated = remove_clear_pauses(merged, pauses, audio, movement, fps, pre, post)
+    recovery = recovery_spans(features, pauses, movement, audio, fps)
+    separated = split_recoveries(merged, recovery, primary, movement, audio, fps, pre, post)
     return [{'start': round(start, 3), 'end': round(end, 3)} for start, end in separated]

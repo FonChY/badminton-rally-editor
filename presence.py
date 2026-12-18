@@ -1,5 +1,6 @@
 """Estimate court occupancy from persistent foreground silhouettes."""
 from collections import deque
+from math import hypot, log
 import statistics
 import subprocess
 
@@ -99,6 +100,70 @@ def side_boundary(frames):
     return (low + high) / 2 if high - low >= .09 else None
 
 
+def player_motion(boxes, fps):
+    """Track silhouettes and distinguish prolonged straight walking from reactive actions."""
+    tracks = []
+    active = {}
+    frame_tracks = []
+    for index, frame_boxes in enumerate(boxes):
+        frame_boxes = frame_boxes or []
+        matches = []
+        for track_id, (previous_index, previous) in active.items():
+            elapsed = index - previous_index
+            if elapsed > 3:
+                continue
+            for box_id, box in enumerate(frame_boxes):
+                distance = hypot((box[0] - previous[0]) * WIDTH / HEIGHT, box[1] - previous[1])
+                if distance < max(.035, .28 * max(box[3], previous[3])) * elapsed and .45 < box[3] / previous[3] < 2.2:
+                    cost = distance + .06 * abs(log(box[3] / previous[3]))
+                    matches.append((cost, track_id, box_id))
+        matched, used = set(), set()
+        current = []
+        for _, track_id, box_id in sorted(matches):
+            if track_id in matched or box_id in used:
+                continue
+            matched.add(track_id)
+            used.add(box_id)
+            tracks[track_id][index] = frame_boxes[box_id]
+            active[track_id] = (index, frame_boxes[box_id])
+            current.append(track_id)
+        for box_id, box in enumerate(frame_boxes):
+            if box_id in used:
+                continue
+            track_id = len(tracks)
+            tracks.append({index: box})
+            active[track_id] = (index, box)
+            current.append(track_id)
+        active = {track_id: item for track_id, item in active.items() if index - item[0] <= 3}
+        frame_tracks.append(current)
+
+    walking, reactive, tracked = [], [], []
+    radius = max(3, round(fps * .625))
+    aspect = WIDTH / HEIGHT
+    for index, ids in enumerate(frame_tracks):
+        walks = reactions = reliable = 0
+        for track_id in ids:
+            track = tracks[track_id]
+            observed = [(i, track[i]) for i in range(index - radius, index + radius + 1) if i in track]
+            if len(observed) < fps or observed[-1][0] - observed[0][0] < fps:
+                continue
+            reliable += 1
+            first, last = observed[0], observed[-1]
+            height = statistics.median(box[3] for _, box in observed)
+            travel = sum(hypot((right[1][0] - left[1][0]) * aspect, right[1][1] - left[1][1])
+                         for left, right in zip(observed, observed[1:]))
+            distance = hypot((last[1][0] - first[1][0]) * aspect, last[1][1] - first[1][1])
+            speed = distance * fps / (last[0] - first[0]) / height
+            straightness = distance / max(.001, travel)
+            height_change = (max(box[3] for _, box in observed) - min(box[3] for _, box in observed)) / height
+            walks += .18 <= speed <= 1.7 and straightness >= .70
+            reactions += speed > 1.7 or (height_change > .34 and straightness < .65)
+        walking.append(walks)
+        reactive.append(reactions)
+        tracked.append(reliable)
+    return {'walking_players': walking, 'reactive_players': reactive, 'tracked_players': tracked}
+
+
 def extract(path, duration, frames, fps, progress=lambda *_: None):
     background = background_frame(path, duration)
     if background is None:
@@ -125,5 +190,8 @@ def extract(path, duration, frames, fps, progress=lambda *_: None):
         quality.append(1)
     presence.extend([0] * (frames - len(presence)))
     quality.extend([0] * (frames - len(quality)))
+    motion = player_motion(boxes, fps)
+    for values in motion.values():
+        values.extend([0] * (frames - len(values)))
     progress(1)
-    return {'court_presence': presence, 'court_quality': quality}
+    return {'court_presence': presence, 'court_quality': quality, **motion}
