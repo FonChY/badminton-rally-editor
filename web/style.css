@@ -251,6 +251,7 @@ progress {
 }
 
 .video-stage {
+  width:100%;
   background:#080c0a;
   aspect-ratio:16/9;
   max-height:42vh;

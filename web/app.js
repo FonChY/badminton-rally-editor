@@ -48,6 +48,7 @@ async function perform(route, payload, preferredSelection = selected) {
 }
 function applyState(next) {
   const changedSource = next.source?.path !== state.source?.path;
+  const firstClips = !state.clips.length && next.clips.length > 0;
   state = next;
   if (changedSource) {
     selected = -1;
@@ -78,6 +79,7 @@ function applyState(next) {
   if (state.clips.length) selected = Math.min(Math.max(selected, 0), state.clips.length - 1);
   else selected = -1;
   render();
+  if (firstClips && video.readyState > 0) seek(activeClip().start);
 }
 function updateControls() {
   const busy = isBusy();
@@ -223,7 +225,10 @@ video.addEventListener('timeupdate', () => {
   if (playback === 'all' && selected < state.clips.length - 1) play(selected + 1, 'all');
   else { playback = null; video.pause(); seek(activeClip().end); }
 });
-video.addEventListener('loadedmetadata', updatePlayhead);
+video.addEventListener('loadedmetadata', () => {
+  if (activeClip()) seek(activeClip().start);
+  else updatePlayhead();
+});
 video.addEventListener('error', () => { if (previewKey) toast('浏览器无法播放预览文件，请重新导入视频。'); });
 $('timeline').addEventListener('click', event => {
   if (!duration()) return;
