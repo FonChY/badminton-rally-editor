@@ -9,6 +9,8 @@ import subprocess
 import sys
 import tempfile
 
+import subtitles
+
 ROOT = Path(__file__).resolve().parent
 CACHE = ROOT / '.rally-data'
 EXPORTS = ROOT / 'exports'
@@ -64,7 +66,7 @@ def command_output(command):
     return subprocess.run(command, capture_output=True, text=True, check=True).stdout
 
 
-def pipeline(info, preview):
+def pipeline(info, preview, binary='ffmpeg'):
     hdr = info['transfer'] in ('arib-std-b67', 'smpte2084')
     width, height = info['width'], info['height']
     ratio = min(960 / width, 540 / height, 1) if preview else 1
@@ -72,7 +74,7 @@ def pipeline(info, preview):
     filters = ['scale=' + str(width) + ':' + str(height), 'format=yuv420p']
     decode = []
     encoder = ['-c:v', 'libx264', '-preset', 'fast', '-crf', '24' if preview else '19']
-    capabilities = command_output(['ffmpeg', '-hide_banner', '-filters'])
+    capabilities = command_output([binary, '-hide_banner', '-filters'])
     if hdr:
         if sys.platform == 'darwin' and 'scale_vt' in capabilities and info['rotation'] % 360 == 0:
             decode = ['-hwaccel', 'videotoolbox', '-hwaccel_output_format', 'videotoolbox_vld']
@@ -86,7 +88,7 @@ def pipeline(info, preview):
                        f'scale={width}:{height}', 'format=yuv420p']
         else:
             raise RuntimeError('当前 FFmpeg 缺少 HDR 转 SDR 滤镜（scale_vt 或 zscale）')
-    elif sys.platform == 'darwin' and 'h264_videotoolbox' in command_output(['ffmpeg', '-hide_banner', '-encoders']):
+    elif sys.platform == 'darwin' and 'h264_videotoolbox' in command_output([binary, '-hide_banner', '-encoders']):
         encoder = ['-c:v', 'h264_videotoolbox', '-b:v', '1600k' if preview else '12M', '-allow_sw', '1']
     output = ['-vf', ','.join(filters), *encoder, '-pix_fmt', 'yuv420p',
               '-c:a', 'aac', '-b:a', '128k' if preview else '192k', '-ar', '48000', '-ac', '2',
@@ -96,11 +98,11 @@ def pipeline(info, preview):
     return decode, output
 
 
-def ffmpeg(command, duration=None, progress=lambda *_: None):
+def ffmpeg(command, duration=None, progress=lambda *_: None, *, binary='ffmpeg', cwd=None):
     with tempfile.TemporaryFile(mode='w+') as errors:
-        with subprocess.Popen(['ffmpeg', '-hide_banner', '-nostdin', '-v', 'error', '-y',
+        with subprocess.Popen([binary, '-hide_banner', '-nostdin', '-v', 'error', '-y',
                                '-progress', 'pipe:1', '-nostats', *command],
-                              stdout=subprocess.PIPE, stderr=errors, text=True) as process:
+                              stdout=subprocess.PIPE, stderr=errors, text=True, cwd=cwd) as process:
             for line in process.stdout:
                 if duration and line.startswith('out_time_us='):
                     try:
@@ -132,29 +134,62 @@ def preview_video(info, folder, progress):
     return preview
 
 
-def export_video(info, clips, progress):
+def export_video(info, clips, progress, cues=None, subtitle_mode='none', language='zh'):
     EXPORTS.mkdir(exist_ok=True)
     duration = sum(c['end'] - c['start'] for c in clips)
     stamp = datetime.now().strftime('%Y%m%d-%H%M%S-%f')
     output_path = EXPORTS / f'{Path(info["name"]).stem}_rallies_{stamp}.mp4'
-    decode, output = pipeline(info, preview=False)
+    include_subtitles = cues is not None and subtitle_mode != 'none'
+    binary = subtitles.burn_encoder() if include_subtitles and subtitle_mode == 'hard' else 'ffmpeg'
+    if not binary:
+        raise ValueError('硬字幕需要带 libass 的 FFmpeg，请安装 ffmpeg-full 或选择可开关字幕')
+    decode, output = pipeline(info, preview=False, binary=binary)
     with tempfile.TemporaryDirectory(prefix='render-', dir=EXPORTS) as directory:
         working = Path(directory)
         rendered = 0.0
         files = []
+        rendered_durations = []
         for index, clip in enumerate(clips):
             length = clip['end'] - clip['start']
             name = f'clip-{index:04d}.mp4'
+            clip_output = output.copy()
+            if include_subtitles and subtitle_mode == 'hard':
+                lines = subtitles.remap(cues, [clip])
+                if lines:
+                    subtitle_name = f'clip-{index:04d}.srt'
+                    (working / subtitle_name).write_text(subtitles.srt_text(lines), encoding='utf-8')
+                    font = 'Hiragino Sans GB' if sys.platform == 'darwin' else 'sans-serif'
+                    style = f'FontName={font},FontSize=18,Outline=2,Shadow=0,Alignment=2,MarginV=15'
+                    clip_output[1] += f",subtitles={subtitle_name}:force_style='{style}'"
             ffmpeg([*decode, '-ss', f'{clip["start"]:.3f}', '-i', info['path'],
-                    '-t', f'{length:.3f}', *maps(info), *output, '-r', info['fps'], str(working / name)],
+                    '-t', f'{length:.3f}', *maps(info), *clip_output, '-r', info['fps'], str(working / name)],
                    length, lambda proportion: progress(min(.97, (rendered + length * proportion) / duration * .97),
-                                                       f'正在导出片段 {index + 1}/{len(clips)}'))
+                                                       f'正在导出片段 {index + 1}/{len(clips)}'),
+                   binary=binary, cwd=working)
             rendered += length
             files.append(f"file '{name}'")
+            if include_subtitles:
+                rendered_durations.append(float(command_output(['ffprobe', '-v', 'error', '-show_entries',
+                    'format=duration', '-of', 'default=noprint_wrappers=1:nokey=1', str(working / name)])))
         manifest = working / 'clips.txt'
         manifest.write_text('\n'.join(files) + '\n')
         progress(.98, '正在拼接片段')
-        ffmpeg(['-f', 'concat', '-safe', '0', '-i', str(manifest), '-c', 'copy', '-movflags', '+faststart',
-                str(working / 'result.mp4')])
+        concat = ['-f', 'concat', '-safe', '0', '-i', str(manifest)]
+        if include_subtitles:
+            mapped = subtitles.remap(cues, clips, rendered_durations)
+            srt = working / 'captions.srt'
+            srt.write_text(subtitles.srt_text(mapped), encoding='utf-8')
+            if mapped and subtitle_mode == 'soft':
+                lang = {'zh': 'zho', 'en': 'eng'}.get(language, 'und')
+                concat += ['-i', str(srt), '-map', '0:v:0', '-map', '0:a:0?', '-map', '1:0',
+                           '-c', 'copy', '-c:s', 'mov_text', '-metadata:s:s:0', f'language={lang}',
+                           '-disposition:s:0', 'default']
+            else:
+                concat += ['-c', 'copy']
+        else:
+            concat += ['-c', 'copy']
+        ffmpeg([*concat, '-movflags', '+faststart', str(working / 'result.mp4')])
         shutil.move(working / 'result.mp4', output_path)
+        if include_subtitles:
+            shutil.move(srt, output_path.with_suffix('.srt'))
     return output_path

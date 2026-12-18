@@ -9,6 +9,12 @@ let requesting = false;
 let polling = true;
 let toastTimer;
 let comparing = false;
+let subtitleKey = '';
+let subtitleSource = '';
+let generatedSubtitles = false;
+let hadSubtitleCues = false;
+let draftSubtitles = [];
+const subtitleTrack = video.addTextTrack('subtitles', '语音字幕', 'zh');
 
 function time(seconds, precision = false) {
   const value = Math.max(0, Number(seconds) || 0);
@@ -41,6 +47,7 @@ async function perform(route, payload, preferredSelection = selected) {
   updateControls();
   try {
     const result = await request(route, payload);
+    if (route === '/api/subtitles/save' || route === '/api/subtitles/generate') subtitleKey = '';
     selected = preferredSelection;
     applyState(result);
     if (result.notice) toast(result.notice);
@@ -98,6 +105,7 @@ function updateControls() {
   $('next').disabled ||= selected >= state.clips.length - 1;
   $('save-status').textContent = requesting ? '正在保存…' : '编辑记录自动保存';
   drawReview();
+  updateSubtitleControls();
 }
 function render() {
   const job = state.job;
@@ -109,6 +117,7 @@ function render() {
   $('progress-label').textContent = Math.round((job.progress || 0) * 100) + '%';
   $('output-box').hidden = !state.output;
   $('output-path').textContent = state.output || '';
+  $('download-export-srt').hidden = !state.output_subtitle;
   const kept = state.clips.reduce((sum, clip) => sum + clip.end - clip.start, 0);
   $('total').textContent = duration() ? time(duration()) : '—';
   $('kept-time').textContent = duration() ? time(kept) : '—';
@@ -127,6 +136,7 @@ function render() {
   drawTimeline();
   drawList();
   drawEdit();
+  drawSubtitlePanel();
   updateControls();
   updatePlayhead();
 }
@@ -237,6 +247,92 @@ function drawReview() {
   $('review-clips').textContent = '建议保留 ' + result.clips.map(clip => `${time(clip.start, true)}–${time(clip.end, true)}`).join('、');
   $('apply-review').disabled = isBusy() || JSON.stringify(result.clips) === JSON.stringify([activeClip()]);
 }
+function subtitleDirty() {
+  return JSON.stringify(draftSubtitles) !== JSON.stringify(state.subtitles ?? []);
+}
+function updateSubtitleControls() {
+  const available = ready() && !isBusy();
+  const generated = state.subtitles != null;
+  const dirty = subtitleDirty();
+  $('generate-subtitles').disabled = !available || !state.source?.has_audio;
+  $('subtitle-language').disabled = !available;
+  $('subtitle-profile').disabled = !available;
+  $('subtitle-mode').disabled = !available || !generated;
+  $('subtitle-mode').querySelector('[value="hard"]').disabled = !state.subtitle_burn_available;
+  $('show-subtitles').disabled = !generated;
+  $('save-subtitles').disabled = !available || !dirty;
+  $('add-subtitle').disabled = !available;
+  $('download-srt').hidden = !generated;
+  $('download-srt').setAttribute('aria-disabled', String(dirty || !state.clips.length));
+  $('subtitle-list').querySelectorAll('input,textarea,button').forEach(control => { control.disabled = !available; });
+  if (dirty) $('subtitle-detail').textContent = '有未保存的字幕修改，保存后可预览及导出。';
+  else if (generated) {
+    const kept = state.subtitles.filter(cue => state.clips.some(clip => Math.min(cue.end, clip.end) - Math.max(cue.start, clip.start) >= .08)).length;
+    $('subtitle-detail').textContent = state.subtitles.length ? `原片 ${state.subtitles.length} 条 · 保留片段内 ${kept} 条。导出时自动换算至剪辑后的时间轴。` : '本次没有识别到足够清晰的人声，可切换音频环境重试，也可以手动添加字幕。';
+  } else if (state.source && !state.source.has_audio) {
+    $('subtitle-detail').textContent = '原视频没有音轨，可以手动添加字幕。';
+  } else {
+    $('subtitle-detail').textContent = '本地识别比赛现场人声，首次使用自动下载模型。';
+  }
+}
+function syncSubtitlePreview() {
+  while (subtitleTrack.cues?.length) subtitleTrack.removeCue(subtitleTrack.cues[0]);
+  for (const cue of state.subtitles ?? []) {
+    const text = cue.text.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
+    subtitleTrack.addCue(new VTTCue(cue.start, cue.end, text));
+  }
+  subtitleTrack.mode = $('show-subtitles').checked && state.subtitles?.length ? 'showing' : 'hidden';
+}
+function drawSubtitlePanel() {
+  const source = state.source?.path || '';
+  const generated = state.subtitles != null;
+  const key = JSON.stringify([source, state.subtitles, state.subtitle_language, state.subtitle_profile]);
+  if (key !== subtitleKey) {
+    if (source !== subtitleSource || (!generatedSubtitles && generated) || (!hadSubtitleCues && state.subtitles?.length)) {
+      $('subtitle-mode').value = state.subtitles?.length ? (state.subtitle_burn_available ? 'hard' : 'soft') : 'none';
+      $('subtitle-language').value = state.subtitle_language || 'zh';
+      $('subtitle-profile').value = state.subtitle_profile || 'distant';
+    }
+    subtitleKey = key;
+    subtitleSource = source;
+    generatedSubtitles = generated;
+    hadSubtitleCues = !!state.subtitles?.length;
+    draftSubtitles = (state.subtitles ?? []).map(cue => ({...cue}));
+    drawSubtitleRows();
+    syncSubtitlePreview();
+  }
+  if ($('subtitle-mode').value === 'hard' && !state.subtitle_burn_available) $('subtitle-mode').value = 'soft';
+  $('generate-subtitles').textContent = generated ? '重新识别字幕' : '生成语音字幕';
+  $('subtitle-count').textContent = generated ? `${state.subtitles.length} 条` : '未生成';
+}
+function drawSubtitleRows() {
+  const list = $('subtitle-list');
+  list.replaceChildren();
+  list.hidden = !draftSubtitles.length;
+  draftSubtitles.forEach((cue, index) => {
+    const row = document.createElement('div');
+    row.className = 'subtitle-row';
+    for (const [name, field] of [['开始（秒）', 'start'], ['结束（秒）', 'end']]) {
+      const label = document.createElement('label');
+      label.textContent = name;
+      const input = document.createElement('input');
+      input.type = 'number'; input.min = '0'; input.max = duration(); input.step = '.001';
+      input.value = Number.isFinite(cue[field]) ? cue[field] : '';
+      input.addEventListener('input', () => { cue[field] = input.valueAsNumber; updateSubtitleControls(); });
+      label.append(input); row.append(label);
+    }
+    const label = document.createElement('label'); label.className = 'subtitle-text'; label.textContent = '字幕文字';
+    const input = document.createElement('textarea');
+    input.rows = 1; input.maxLength = 500; input.value = cue.text;
+    input.addEventListener('input', () => { cue.text = input.value; updateSubtitleControls(); });
+    label.append(input); row.append(label);
+    const jump = document.createElement('button'); jump.textContent = '定位';
+    jump.addEventListener('click', () => { playback = null; video.pause(); seek(cue.start); });
+    const remove = document.createElement('button'); remove.textContent = '删除';
+    remove.addEventListener('click', () => { draftSubtitles.splice(index, 1); drawSubtitleRows(); updateSubtitleControls(); });
+    row.append(jump, remove); list.append(row);
+  });
+}
 function seek(value) {
   if (!previewKey) return;
   video.currentTime = Math.min(Math.max(0, value), duration());
@@ -304,6 +400,7 @@ $('sensitivity').addEventListener('input', () => { $('sensitivity-value').textCo
 $('import').addEventListener('click', () => {
   const path = $('source').value.trim();
   if (!path) { toast('请输入本地视频路径'); return; }
+  if (subtitleDirty() && !confirm('当前字幕有未保存的修改，继续导入吗？')) return;
   playback = null; video.pause();
   perform('/api/source', {path}, -1);
 });
@@ -380,8 +477,39 @@ $('add').addEventListener('click', () => {
   saveClips(clips, position);
 });
 $('export').addEventListener('click', () => {
+  if (subtitleDirty()) { toast('请先保存字幕修改'); return; }
   playback = null; video.pause();
-  perform('/api/export', {clips: state.clips});
+  perform('/api/export', {clips: state.clips, subtitle_mode: $('subtitle-mode').value});
+});
+$('generate-subtitles').addEventListener('click', () => {
+  if ((state.subtitles != null || subtitleDirty()) && !confirm('重新识别将替换目前的字幕，继续吗？')) return;
+  playback = null; video.pause();
+  perform('/api/subtitles/generate', {language: $('subtitle-language').value, profile: $('subtitle-profile').value});
+});
+$('show-subtitles').addEventListener('change', () => {
+  subtitleTrack.mode = $('show-subtitles').checked ? 'showing' : 'hidden';
+});
+$('add-subtitle').addEventListener('click', () => {
+  const start = Math.round(video.currentTime * 1000) / 1000;
+  const next = draftSubtitles.filter(cue => cue.start > start).sort((a, b) => a.start - b.start)[0];
+  const end = Math.min(start + 2, next?.start ?? duration(), duration());
+  if (end - start < .08 || draftSubtitles.some(cue => cue.start <= start && start < cue.end)) {
+    toast('请将播放头移至没有字幕的时间段'); return;
+  }
+  draftSubtitles.push({start, end, text: ''});
+  draftSubtitles.sort((a, b) => a.start - b.start);
+  drawSubtitleRows(); updateSubtitleControls();
+  const index = draftSubtitles.findIndex(cue => cue.start === start);
+  $('subtitle-list').children[index]?.querySelector('textarea')?.focus();
+});
+$('save-subtitles').addEventListener('click', () => {
+  if (draftSubtitles.some(cue => !Number.isFinite(cue.start) || !Number.isFinite(cue.end) || !cue.text.trim())) {
+    toast('请填写每条字幕的有效时间和文字'); return;
+  }
+  perform('/api/subtitles/save', {cues: draftSubtitles});
+});
+$('download-srt').addEventListener('click', event => {
+  if (subtitleDirty() || !state.clips.length) { event.preventDefault(); toast('请先保存字幕修改并保留片段'); }
 });
 async function poll() {
   if (!polling || requesting) return;

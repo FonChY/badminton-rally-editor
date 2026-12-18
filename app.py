@@ -12,6 +12,7 @@ import webbrowser
 import detector
 import media
 import review
+import subtitles
 
 DEFAULT_SOURCE = Path.home() / 'Downloads' / 'IMG_5747_20261217.MOV'
 WEB = media.ROOT / 'web'
@@ -64,6 +65,10 @@ class Project:
         self.params = DEFAULT_PARAMS.copy()
         self.job = {'status': 'idle', 'progress': 0, 'message': '请选择原视频'}
         self.output = None
+        self.output_subtitle = None
+        self.cues = None
+        self.subtitle_language = 'zh'
+        self.subtitle_profile = 'distant'
 
     def update(self, progress, message):
         with self.lock:
@@ -80,13 +85,20 @@ class Project:
                     'analyzed': self.features is not None,
                     'automatic': self.automatic,
                     'comparison': compare_clips(self.clips, self.automatic),
-                    'output': str(self.output) if self.output else None}
+                    'output': str(self.output) if self.output else None,
+                    'output_subtitle': str(self.output_subtitle) if self.output_subtitle else None,
+                    'subtitles': self.cues, 'subtitle_language': self.subtitle_language,
+                    'subtitle_profile': self.subtitle_profile,
+                    'subtitle_burn_available': bool(subtitles.burn_encoder())}
 
     def start(self, source):
         with self.lock:
             if self.job['status'] == 'running':
                 raise ValueError('请等待当前任务结束')
             self.info = self.folder = self.features = self.output = None
+            self.output_subtitle = self.cues = None
+            self.subtitle_language = 'zh'
+            self.subtitle_profile = 'distant'
             self.clips = []
             self.automatic = []
             self.params = DEFAULT_PARAMS.copy()
@@ -126,12 +138,22 @@ class Project:
                     self.clips = detector.detect(features, info['duration'], **self.params)
                     self.save()
                 self.automatic = detector.detect(features, info['duration'], **self.params)
+                subtitle_path = folder / 'subtitles.json'
+                if subtitle_path.exists():
+                    saved_subtitles = json.loads(subtitle_path.read_text(encoding='utf-8'))
+                    self.subtitle_language = subtitles.language_code(saved_subtitles['language'])
+                    self.subtitle_profile = subtitles.profile_code(saved_subtitles.get('profile', 'distant'))
+                    self.cues = subtitles.validate_cues(saved_subtitles['cues'], info['duration'])
                 export_path = folder / 'last-export.json'
                 if export_path.exists():
                     saved_export = json.loads(export_path.read_text())
                     output = Path(saved_export['output'])
-                    if saved_export['clips'] == self.clips and output.is_file():
+                    subtitle_match = (saved_export.get('subtitles') is None or
+                                      saved_export['subtitles'] == self.cues)
+                    if saved_export['clips'] == self.clips and subtitle_match and output.is_file():
                         self.output = output
+                        if saved_export.get('subtitles') is not None and output.with_suffix('.srt').is_file():
+                            self.output_subtitle = output.with_suffix('.srt')
                 self.job = {'status': 'ready', 'progress': 1, 'message': '可以预览、复核和导出片段'}
         except Exception as error:
             self.fail(error)
@@ -143,6 +165,9 @@ class Project:
     def save(self):
         media.atomic_json(self.folder / 'edits.json', {'clips': self.clips, 'params': self.params})
 
+    def invalidate_output(self):
+        self.output = self.output_subtitle = None
+
     def redetect(self, params):
         with self.lock:
             self.require_ready()
@@ -152,7 +177,7 @@ class Project:
             self.automatic = detector.detect(self.features, self.info['duration'], **self.params)
             self.clips = [clip.copy() for clip in self.automatic]
             self.save()
-            self.output = None
+            self.invalidate_output()
             self.job = {'status': 'ready', 'progress': 1, 'message': '已重新生成候选片段'}
 
     def compare(self, params):
@@ -179,7 +204,7 @@ class Project:
             self.require_ready()
             self.clips = validated_clips(clips, self.info['duration'])
             self.save()
-            self.output = None
+            self.invalidate_output()
 
     def edit_boundary(self, index, start, end):
         with self.lock:
@@ -211,21 +236,71 @@ class Project:
                 messages.append(f'已移除 {removed} 个被覆盖或剩余不足 0.1 秒的片段')
             return '；'.join(messages) or '边界已保存'
 
-    def start_export(self, clips):
+    def save_subtitles(self, cues, language, profile):
+        validated = subtitles.validate_cues(cues, self.info['duration'])
+        media.atomic_json(self.folder / 'subtitles.json', {'cues': validated, 'language': language, 'profile': profile})
+        self.cues, self.subtitle_language, self.subtitle_profile = validated, language, profile
+        self.invalidate_output()
+
+    def edit_subtitles(self, cues):
         with self.lock:
+            self.require_ready()
+            self.save_subtitles(cues, self.subtitle_language, self.subtitle_profile)
+            return '字幕已保存'
+
+    def start_subtitles(self, language, profile):
+        with self.lock:
+            self.require_ready()
+            if not self.info['has_audio']:
+                raise ValueError('原视频没有音轨，无法自动识别字幕')
+            language = subtitles.language_code(language)
+            profile = subtitles.profile_code(profile)
+            self.job = {'status': 'running', 'progress': 0, 'message': '正在准备本地字幕识别'}
+            info = self.info.copy()
+        threading.Thread(target=self.transcribe, args=(info, language, profile), daemon=True).start()
+
+    def transcribe(self, info, language, profile):
+        try:
+            cues = subtitles.transcribe(info, media.CACHE / 'models', language, self.update, profile)
+            with self.lock:
+                self.save_subtitles(cues, language, profile)
+                message = f'已本地识别 {len(cues)} 条字幕，可预览和校对' if cues else '未识别到足够清晰的人声，可切换识别模式或手动添加字幕'
+                self.job = {'status': 'ready', 'progress': 1, 'message': message}
+        except Exception as error:
+            self.fail(error)
+
+    def current_srt(self):
+        with self.lock:
+            if self.cues is None:
+                return None
+            return subtitles.srt_text(subtitles.remap(self.cues, self.clips))
+
+    def start_export(self, clips, subtitle_mode='none'):
+        with self.lock:
+            self.require_ready()
+            if subtitle_mode not in ('none', 'soft', 'hard'):
+                raise ValueError('请选择有效的字幕导出方式')
+            if subtitle_mode != 'none' and self.cues is None:
+                raise ValueError('请先生成或保存字幕')
+            if subtitle_mode == 'hard' and not subtitles.burn_encoder():
+                raise ValueError('硬字幕需要 ffmpeg-full，请安装后重启，或选择可开关字幕')
             self.edit(clips)
             if not self.clips:
                 raise ValueError('请至少保留一个片段')
             self.job = {'status': 'running', 'progress': 0, 'message': '正在准备导出'}
             info, clips = self.info.copy(), [clip.copy() for clip in self.clips]
-        threading.Thread(target=self.render, args=(info, clips), daemon=True).start()
+            cues = [cue.copy() for cue in self.cues] if subtitle_mode != 'none' else None
+            language = self.subtitle_language
+        threading.Thread(target=self.render, args=(info, clips, cues, subtitle_mode, language), daemon=True).start()
 
-    def render(self, info, clips):
+    def render(self, info, clips, cues, subtitle_mode, language):
         try:
-            output = media.export_video(info, clips, self.update)
+            output = media.export_video(info, clips, self.update, cues, subtitle_mode, language)
             with self.lock:
-                media.atomic_json(self.folder / 'last-export.json', {'clips': clips, 'output': str(output)})
+                media.atomic_json(self.folder / 'last-export.json', {'clips': clips, 'output': str(output),
+                                 'subtitles': cues, 'subtitle_mode': subtitle_mode})
                 self.output = output
+                self.output_subtitle = output.with_suffix('.srt') if cues is not None else None
                 self.job = {'status': 'ready', 'progress': 1, 'message': '已导出剪辑视频'}
         except Exception as error:
             self.fail(error)
@@ -276,7 +351,7 @@ class Handler(BaseHTTPRequestHandler):
         if partial:
             self.send_header('Content-Range', f'bytes {start}-{end}/{size}')
         if download:
-            self.send_header('Content-Disposition', 'attachment; filename="badminton-rallies.mp4"')
+            self.send_header('Content-Disposition', f'attachment; filename="{download}"')
         self.end_headers()
         if head:
             return
@@ -303,7 +378,26 @@ class Handler(BaseHTTPRequestHandler):
             self.send_file(folder / 'preview.mp4' if folder else None, 'video/mp4', head)
             return
         if route == '/export':
-            self.send_file(self.project.output, 'video/mp4', head, download=True)
+            self.send_file(self.project.output, 'video/mp4', head, download='badminton-rallies.mp4')
+            return
+        if route == '/export-subtitles':
+            self.send_file(self.project.output_subtitle, 'application/x-subrip; charset=utf-8', head,
+                           download='badminton-rallies.srt')
+            return
+        if route == '/subtitles':
+            text = self.project.current_srt()
+            if text is None:
+                self.send_error(404)
+                return
+            body = text.encode('utf-8')
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/x-subrip; charset=utf-8')
+            self.send_header('Content-Disposition', 'attachment; filename="badminton-rallies.srt"')
+            self.send_header('Content-Length', str(len(body)))
+            self.send_header('Cache-Control', 'no-store')
+            self.end_headers()
+            if not head:
+                self.wfile.write(body)
             return
         static = {'/': ('index.html', 'text/html'), '/style.css': ('style.css', 'text/css'),
                   '/app.js': ('app.js', 'text/javascript')}
@@ -333,7 +427,9 @@ class Handler(BaseHTTPRequestHandler):
                        '/api/review': lambda: self.project.review_clip(value['index']),
                        '/api/edits': lambda: self.project.edit(value['clips']),
                        '/api/boundary': lambda: self.project.edit_boundary(value['index'], value['start'], value['end']),
-                       '/api/export': lambda: self.project.start_export(value['clips'])}
+                       '/api/subtitles/generate': lambda: self.project.start_subtitles(value['language'], value.get('profile', 'distant')),
+                       '/api/subtitles/save': lambda: self.project.edit_subtitles(value['cues']),
+                       '/api/export': lambda: self.project.start_export(value['clips'], value.get('subtitle_mode', 'none'))}
             action = actions.get(self.path)
             if action is None:
                 self.send_error(404)
