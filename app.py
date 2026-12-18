@@ -130,8 +130,7 @@ class Project:
                     saved_export = json.loads(export_path.read_text())
                     output = Path(saved_export['output'])
                     if saved_export['clips'] == self.clips and output.is_file():
-                        media.atomic_json(self.folder / 'last-export.json', {'clips': clips, 'output': str(output)})
-                self.output = output
+                        self.output = output
                 self.job = {'status': 'ready', 'progress': 1, 'message': '可以预览、复核和导出片段'}
         except Exception as error:
             self.fail(error)
