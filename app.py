@@ -105,14 +105,14 @@ class Project:
             if feature_path.exists():
                 features = json.loads(feature_path.read_text())
                 if features.get('version') != detector.FEATURE_VERSION:
-                    self.update(.45, '正在分析发球准备与羽毛球轨迹候选')
+                    self.update(.45, '正在分析球场人员到位与回合连续性')
                     features = detector.enrich(features, preview,
-                        lambda value: self.update(.45 + value * .54, '正在分析发球准备与羽毛球轨迹候选'),
-                        info['has_audio'])
+                        lambda value: self.update(.45 + value * .54, '正在分析球场人员到位与回合连续性'),
+                        info['has_audio'], info['duration'])
                     media.atomic_json(feature_path, features)
             else:
                 features = detector.extract(preview, info['duration'], info['has_audio'],
-                                            lambda value: self.update(.45 + value * .54, '正在分析球场运动、击球声与轨迹候选'))
+                                            lambda value: self.update(.45 + value * .54, '正在分析球场人员到位、运动与击球声'))
                 media.atomic_json(feature_path, features)
             with self.lock:
                 self.features = features
