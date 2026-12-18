@@ -70,6 +70,12 @@ func analyze() async throws {
     let reader = try AVAssetReader(asset: asset)
     let start = arguments.count > 3 ? Double(arguments[3]) ?? 0 : 0
     let duration = try await asset.load(.duration).seconds
+    let transform = try await track.load(.preferredTransform)
+    let orientation: CGImagePropertyOrientation
+    if transform.b > 0.9 { orientation = .right }
+    else if transform.b < -0.9 { orientation = .left }
+    else if transform.a < -0.9 { orientation = .down }
+    else { orientation = .up }
     let end = arguments.count > 4 ? Double(arguments[4]) ?? duration : duration
     reader.timeRange = CMTimeRange(start: CMTime(seconds: start, preferredTimescale: 600),
                                   end: CMTime(seconds: end, preferredTimescale: 600))
@@ -87,7 +93,7 @@ func analyze() async throws {
             guard time + 0.001 >= nextTime, let buffer = CMSampleBufferGetImageBuffer(sample) else { return }
             nextTime += 1 / fps
             if nextTime < time { nextTime = time + 1 / fps }
-            let image = CIImage(cvPixelBuffer: buffer)
+            let image = CIImage(cvPixelBuffer: buffer).oriented(orientation)
             let full = image.extent
             // Overlapping court-sized tiles recover smaller, distant players that
             // may be missed when the entire wide shot is downsampled by Vision.

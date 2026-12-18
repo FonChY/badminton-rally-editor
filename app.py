@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import shutil
 import threading
+from urllib.parse import unquote
 import webbrowser
 
 import detector
@@ -388,8 +389,7 @@ class Handler(BaseHTTPRequestHandler):
                            download='badminton-rallies.srt')
             return
         if route == '/highlight/source':
-            info = self.project.highlight.info
-            self.send_file(Path(info['path']) if info else None, 'video/mp4', head)
+            self.send_file(self.project.highlight.preview, 'video/mp4', head)
             return
         if route == '/highlight/export':
             self.send_file(self.project.highlight.output, 'video/mp4', head, download='badminton-closeups.mp4')
@@ -430,6 +430,12 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         try:
+            if self.path == '/api/highlight/upload':
+                length = int(self.headers.get('Content-Length', 0))
+                name = unquote(self.headers.get('X-Video-Name', ''))
+                self.project.highlight.receive_upload(name, self.rfile, length)
+                self.respond_json(self.project.snapshot())
+                return
             if self.headers.get('Content-Type', '').split(';')[0] != 'application/json':
                 raise ValueError('仅接受 JSON 请求')
             length = int(self.headers.get('Content-Length', 0))
@@ -445,6 +451,7 @@ class Handler(BaseHTTPRequestHandler):
                        '/api/subtitles/generate': lambda: self.project.start_subtitles(value['language'], value.get('profile', 'distant')),
                        '/api/subtitles/save': lambda: self.project.edit_subtitles(value['cues']),
                        '/api/highlight/analyze': lambda: self.project.highlight.start(value['filename'], value.get('force', False)),
+                       '/api/highlight/analyze-path': lambda: self.project.highlight.start_path(value['path'], value.get('force', False)),
                        '/api/highlight/save': lambda: self.project.highlight.edit(value['events']),
                        '/api/highlight/render': lambda: self.project.highlight.start_render(),
                        '/api/export': lambda: self.project.start_export(value['clips'], value.get('subtitle_mode', 'none'))}
@@ -468,12 +475,13 @@ def main():
     parser.add_argument('source', nargs='?', default=str(DEFAULT_SOURCE) if DEFAULT_SOURCE.is_file() else None)
     parser.add_argument('--port', type=int, default=8765)
     parser.add_argument('--no-browser', action='store_true')
+    parser.add_argument('--closeups-only', action='store_true', help='启动工作台时只使用集锦特写模块')
     args = parser.parse_args()
     for binary in ('ffmpeg', 'ffprobe'):
         if not shutil.which(binary):
             parser.error(f'未找到 {binary}，请先执行 brew install ffmpeg')
     server = ThreadingHTTPServer(('127.0.0.1', args.port), Handler)
-    if args.source:
+    if args.source and not args.closeups_only:
         Handler.project.start(args.source)
     url = f'http://127.0.0.1:{server.server_port}/'
     print(f'羽毛球回合剪辑器 · {url}', flush=True)

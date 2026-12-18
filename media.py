@@ -43,6 +43,7 @@ def probe(path):
     return {'path': str(path), 'name': path.name, 'duration': duration,
             'width': width, 'height': height, 'fps': rate,
             'video_index': video['index'], 'has_audio': any(s['codec_type'] == 'audio' for s in info['streams']),
+            'audio_codecs': [s.get('codec_name', '') for s in info['streams'] if s['codec_type'] == 'audio'],
             'transfer': video.get('color_transfer', ''), 'pix_fmt': video.get('pix_fmt', ''),
             'rotation': rotation}
 
@@ -64,6 +65,16 @@ def atomic_json(path, value):
 
 def command_output(command):
     return subprocess.run(command, capture_output=True, text=True, check=True).stdout
+
+
+def video_binary(info):
+    # A rotated HDR file cannot use the fixed-orientation VideoToolbox scale
+    # path. The full Homebrew build includes the zscale fallback when installed.
+    if info['transfer'] in ('arib-std-b67', 'smpte2084') and info['rotation'] % 360:
+        binary = subtitles.burn_encoder()
+        if binary and 'zscale' in command_output([binary, '-hide_banner', '-filters']):
+            return binary
+    return 'ffmpeg'
 
 
 def pipeline(info, preview, binary='ffmpeg'):
@@ -124,10 +135,11 @@ def preview_video(info, folder, progress):
     if preview.is_file():
         return preview
     pending = folder / 'preview-working.mp4'
-    decode, output = pipeline(info, preview=True)
+    binary = video_binary(info)
+    decode, output = pipeline(info, preview=True, binary=binary)
     try:
         ffmpeg([*decode, '-i', info['path'], *maps(info), *output, '-movflags', '+faststart', str(pending)],
-               info['duration'], progress)
+               info['duration'], progress, binary=binary)
         pending.replace(preview)
     finally:
         pending.unlink(missing_ok=True)

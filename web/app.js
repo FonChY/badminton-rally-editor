@@ -344,13 +344,16 @@ function drawSubtitleRows() {
     row.append(jump, remove); list.append(row);
   });
 }
-function closeups() { return state.highlight ?? {files: [], events: [], job: {status: 'idle'}}; }
+function closeups() { return state.highlight ?? {files: [], imports: [], events: [], job: {status: 'idle'}}; }
 function selectedCloseup() { return closeups().events[closeupSelected]; }
 function closeupDuration() { return closeups().source?.duration || 0; }
 function updateCloseupControls() {
   const data = closeups(), busy = isBusy(), item = selectedCloseup();
-  $('closeup-source').disabled = busy || !data.files.length;
-  $('analyze-closeup').disabled = busy || !data.files.length;
+  $('closeup-source').disabled = busy || (!data.files.length && !data.imports?.length);
+  $('analyze-closeup').disabled = $('closeup-source').disabled;
+  $('upload-closeup').disabled = busy;
+  $('closeup-path').disabled = busy;
+  $('analyze-closeup-path').disabled = busy;
   $('preview-closeup').disabled = busy || !item;
   $('add-closeup').disabled = busy || !data.source;
   ['closeup-start','closeup-end','closeup-zoom','closeup-x','closeup-y','pick-closeup','save-closeup','delete-closeup'].forEach(id => {
@@ -361,7 +364,7 @@ function updateCloseupControls() {
 }
 function drawCloseupPanel() {
   const data = closeups();
-  const key = JSON.stringify(data.files);
+  const key = JSON.stringify([data.files,data.imports]);
   if (key !== closeupFilesKey) {
     const select = $('closeup-source');
     const previous = select.value;
@@ -369,7 +372,13 @@ function drawCloseupPanel() {
     for (const name of data.files) {
       const option = document.createElement('option'); option.value = option.textContent = name; select.append(option);
     }
-    select.value = data.files.includes(previous) ? previous : data.files.includes(data.source?.name) ? data.source.name : data.files[0] || '';
+    for (const path of data.imports ?? []) {
+      const option = document.createElement('option'); option.value = 'import:' + path;
+      option.textContent = `已导入 · ${path.split('/').pop()}`; option.title = path; select.append(option);
+    }
+    const values = [...select.options].map(option => option.value);
+    const active = (data.imports ?? []).includes(data.source?.path) ? 'import:' + data.source.path : data.source?.name;
+    select.value = values.includes(previous) ? previous : values.includes(active) ? active : values[0] || '';
     closeupFilesKey = key;
   }
   $('closeup-count').textContent = data.analyzed ? `${data.events.filter(event => event.enabled).length} / ${data.events.length} 处` : '未分析';
@@ -377,11 +386,11 @@ function drawCloseupPanel() {
   $('closeup-status').classList.toggle('error', data.job.status === 'error');
   $('closeup-progress').hidden = data.job.status !== 'running';
   $('closeup-progress').value = data.job.progress || 0;
-  $('closeup-editor').hidden = !data.source;
+  $('closeup-editor').hidden = !data.source || !data.preview;
   $('closeup-output').hidden = !data.output;
   $('closeup-output-path').textContent = data.output || '';
   $('closeup-output-srt').hidden = !data.output_subtitle;
-  const source = data.source?.path || '';
+  const source = data.preview ? data.source?.path : '';
   if (source !== closeupSourceKey) {
     stopCloseupPreview();
     closeupSourceKey = source;
@@ -390,6 +399,12 @@ function drawCloseupPanel() {
     if (source) {
       closeupVideo.src = '/highlight/source?path=' + encodeURIComponent(source);
       $('closeup-stage').style.aspectRatio = `${data.source.width}/${data.source.height}`;
+      if ((data.imports ?? []).includes(source)) {
+        $('closeup-path').value = source;
+        $('closeup-source').value = 'import:' + source;
+      } else if (data.files.includes(data.source.name)) {
+        $('closeup-source').value = data.source.name;
+      }
     } else { closeupVideo.removeAttribute('src'); closeupVideo.load(); }
   }
   if (data.events.length) closeupSelected = Math.min(Math.max(closeupSelected, 0), data.events.length - 1);
@@ -534,10 +549,50 @@ $('closeup-pick').addEventListener('click',event => {
 ['closeup-start','closeup-end','closeup-zoom','closeup-x','closeup-y'].forEach(id => $(id).addEventListener('input',drawCloseupCrop));
 $('analyze-closeup').addEventListener('click',() => {
   const filename = $('closeup-source').value;
-  const force = filename === closeups().source?.name && closeups().analyzed;
+  const imported = filename.startsWith('import:');
+  const path = imported ? filename.slice(7) : '';
+  const force = (imported ? path === closeups().source?.path : filename === closeups().source?.name) && closeups().analyzed;
   if (force && !confirm('重新识别将替换当前特写建议，继续吗？')) return;
   stopCloseupPreview(); closeupVideo.pause();
-  perform('/api/highlight/analyze',{filename,force});
+  if (imported) perform('/api/highlight/analyze-path',{path,force});
+  else perform('/api/highlight/analyze',{filename,force});
+});
+$('analyze-closeup-path').addEventListener('click',() => {
+  const path = $('closeup-path').value.trim();
+  if (!path) { toast('请输入剪辑好的本地视频路径'); return; }
+  stopCloseupPreview(); closeupVideo.pause();
+  perform('/api/highlight/analyze-path',{path});
+});
+$('closeup-path').addEventListener('keydown',event => { if (event.key==='Enter') $('analyze-closeup-path').click(); });
+$('upload-closeup').addEventListener('click', () => $('closeup-file').click());
+$('closeup-file').addEventListener('change', async () => {
+  const file = $('closeup-file').files[0];
+  $('closeup-file').value = '';
+  if (!file || isBusy()) return;
+  stopCloseupPreview(); closeupVideo.pause(); video.pause();
+  requesting = true; updateControls();
+  $('closeup-status').textContent = '正在将视频保存到本机…';
+  $('closeup-progress').hidden = false; $('closeup-progress').value = 0;
+  try {
+    const result = await new Promise((resolve,reject) => {
+      const xhr = new XMLHttpRequest();
+      xhr.open('POST','/api/highlight/upload');
+      xhr.setRequestHeader('Content-Type','application/octet-stream');
+      xhr.setRequestHeader('X-Video-Name',encodeURIComponent(file.name));
+      xhr.upload.onprogress = event => { if (event.lengthComputable) $('closeup-progress').value = event.loaded/event.total; };
+      xhr.onload = () => {
+        try { const data=JSON.parse(xhr.responseText); if (xhr.status>=200 && xhr.status<300) resolve(data); else reject(new Error(data.error || '导入失败')); }
+        catch (error) { reject(error); }
+      };
+      xhr.onerror = () => reject(new Error('本地视频传输失败，请重试'));
+      xhr.onabort = () => reject(new Error('视频传输已取消'));
+      xhr.send(file);
+    });
+    applyState(result); polling = hasRunningJob(result);
+  } catch(error) {
+    toast(error.message);
+    try { const next = await request('/api/state'); applyState(next); polling = hasRunningJob(next); } catch (_) { $('closeup-progress').hidden = true; }
+  } finally { requesting = false; updateControls(); }
 });
 $('save-closeup').addEventListener('click',() => {
   const item = editedCloseup();

@@ -2,9 +2,11 @@
 from bisect import bisect_right
 from collections import defaultdict
 from datetime import datetime
+import hashlib
 import json
 import math
 from pathlib import Path
+import re
 import shutil
 import statistics
 import subprocess
@@ -15,12 +17,34 @@ import threading
 import media
 
 POSE_FPS = 5
-POSE_VERSION = 2
+POSE_VERSION = 3
+VIDEO_EXTENSIONS = {'.mp4', '.mov', '.m4v'}
 
 
 def exported_videos():
     return [path.name for path in sorted(media.EXPORTS.glob('*.mp4'), key=lambda p: p.stat().st_mtime, reverse=True)
             if '_closeups_' not in path.stem]
+
+
+def imported_videos():
+    registry = media.CACHE / 'highlight-imports.json'
+    if not registry.is_file():
+        return []
+    return [path for path in json.loads(registry.read_text()) if Path(path).is_file()]
+
+
+def register_import(path):
+    path = str(path)
+    paths = [previous for previous in imported_videos() if previous != path]
+    media.CACHE.mkdir(exist_ok=True)
+    media.atomic_json(media.CACHE / 'highlight-imports.json', [path, *paths])
+
+
+def checked_video_path(path):
+    path = Path(path).expanduser().resolve(strict=True)
+    if not path.is_file() or path.suffix.lower() not in VIDEO_EXTENSIONS:
+        raise ValueError('请选择本地 MP4、MOV 或 M4V 视频文件')
+    return path
 
 
 def pose_executable():
@@ -61,6 +85,40 @@ def pose_frames(info, folder, progress):
     return frames
 
 
+def detect_scene_cuts(info, folder):
+    cache = folder / 'scene-cuts.json'
+    if cache.is_file():
+        return json.loads(cache.read_text())['cuts']
+    # Fixed-court videos have very subtle edits. Compare the strongest abrupt
+    # frame changes with the ordinary motion scores rather than using a
+    # theatrical scene-change threshold designed for different locations.
+    result = subprocess.run(['ffmpeg', '-hide_banner', '-v', 'error', '-i', info['path'], '-an', '-sn',
+                             '-vf', 'scale=320:-2,scdet=t=0,metadata=print:file=-', '-f', 'null', '-'],
+                            capture_output=True, text=True, check=True)
+    scores = []
+    time = None
+    for line in result.stdout.splitlines():
+        match = re.search(r'pts_time:([\d.e+-]+)', line)
+        if match:
+            time = float(match[1])
+        elif time is not None and line.startswith('lavfi.scd.score='):
+            scores.append((time, float(line.split('=', 1)[1])))
+    threshold = .45
+    if len(scores) >= 20:
+        threshold = max(threshold, statistics.quantiles([score for _, score in scores], n=20)[-1] * 3)
+    groups = []
+    for time, score in scores:
+        if score < threshold or not .3 < time < info['duration'] - .3:
+            continue
+        if groups and time - groups[-1][-1][0] < .35:
+            groups[-1].append((time, score))
+        else:
+            groups.append([(time, score)])
+    cuts = [round(max(group, key=lambda pair: pair[1])[0], 3) for group in groups]
+    media.atomic_json(cache, {'cuts': cuts})
+    return cuts
+
+
 def cut_times(info, folder):
     timeline = folder / 'rally-timeline.json'
     if timeline.is_file():
@@ -77,7 +135,7 @@ def cut_times(info, folder):
             return [sum(lengths[:index]) / total * info['duration'] for index in range(1, len(lengths))] if total else []
         except (KeyError, OSError, ValueError):
             continue
-    return []
+    return detect_scene_cuts(info, folder)
 
 
 def point(person, name, confidence=.25):
@@ -169,8 +227,8 @@ def track_people(frames, cuts, aspect):
     return tracks
 
 
-def near_tail(observation, boundaries, known_cuts):
-    return bool(known_cuts and 0 <= boundaries[observation['group']] - observation['time'] <= 2.5)
+def near_tail(observation, boundaries):
+    return 0 <= boundaries[observation['group']] - observation['time'] <= 2.5
 
 
 def runs(observations, max_gap=.45):
@@ -232,7 +290,7 @@ def candidates(frames, info, cuts):
     proposals = []
     for tid, poses in tracks.items():
         for series in runs([p for p in poses if p['spread'] or p['raised'] == 2]):
-            tail = any(near_tail(p, boundaries, cuts) for p in series)
+            tail = any(near_tail(p, boundaries) for p in series)
             span = series[-1]['time'] - series[0]['time']
             open_arms = any(p['spread'] for p in series)
             minimum = 2 if tail and open_arms else 3 if tail else 5
@@ -246,7 +304,8 @@ def candidates(frames, info, cuts):
                 proposals.append(event)
         # Look for repeated alternating arm and body motion in a small area.
         for index, pose in enumerate(poses):
-            if cuts and not near_tail(pose, boundaries, cuts):
+            tail = near_tail(pose, boundaries)
+            if cuts and not tail:
                 continue
             window = [p for p in poses[max(0, index - 12):index + 1] if pose['time'] - p['time'] <= 2.4]
             if len(window) < 8 or window[-1]['time'] - window[0]['time'] < 1.4:
@@ -265,7 +324,7 @@ def candidates(frames, info, cuts):
                 values = [a['relative_y'] for p in window for a in p['arms'] if a['side'] == side]
                 if len(values) >= 5:
                     arm_motion += reversals(values, .45)
-            if max(motion, sway, foot_motion) >= 2 and arm_motion >= 3:
+            if max(motion, sway, foot_motion) >= (2 if tail else 3) and arm_motion >= (3 if tail else 4):
                 event = event_for(window, poses, boundaries,
                                   '局部反复跳动及挥臂，疑似舞动', 65, 2.2)
                 if event:
@@ -347,14 +406,17 @@ def render_closeups(info, events, progress):
     with tempfile.TemporaryDirectory(prefix='closeups-', dir=media.EXPORTS) as directory:
         working = Path(directory)
         script = working / 'zoom.txt'
-        script.write_text(zoom_filter(info, active), encoding='utf-8')
-        _, pipeline = media.pipeline(info, preview=False)
+        binary = media.video_binary(info)
+        decode, pipeline = media.pipeline(info, preview=False, binary=binary)
+        script.write_text(pipeline[1] + ',' + zoom_filter(info, active), encoding='utf-8')
         encoder = pipeline[2:pipeline.index('-pix_fmt')]
+        color = pipeline[pipeline.index('-color_primaries'):] if '-color_primaries' in pipeline else []
+        audio = ['-c:a', 'copy'] if not info['has_audio'] or all(codec == 'aac' for codec in info.get('audio_codecs', ['aac'])) else ['-c:a', 'aac', '-b:a', '192k']
         pending = working / 'result.mp4'
-        media.ffmpeg(['-i', info['path'], '-map', '0:v:0', '-map', '0:a?', '-map', '0:s?',
-                      '-/vf', str(script), *encoder, '-pix_fmt', 'yuv420p', '-c:a', 'copy', '-c:s', 'copy',
+        media.ffmpeg([*decode, '-i', info['path'], '-map', '0:v:0', '-map', '0:a?', '-map', '0:s?',
+                      '-/vf', str(script), *encoder, '-pix_fmt', 'yuv420p', *color, *audio, '-c:s', 'copy',
                       '-movflags', '+faststart', str(pending)], info['duration'],
-                     lambda value: progress(value * .99, '正在渲染跟随人物的平滑特写'))
+                     lambda value: progress(value * .99, '正在渲染跟随人物的平滑特写'), binary=binary)
         shutil.move(pending, output)
         sidecar = Path(info['path']).with_suffix('.srt')
         if sidecar.is_file():
@@ -365,15 +427,16 @@ def render_closeups(info, events, progress):
 class HighlightProject:
     def __init__(self):
         self.lock = threading.RLock()
-        self.info = self.folder = self.output = None
+        self.info = self.folder = self.output = self.preview = None
         self.events = []
         self.cuts = []
         self.analyzed = False
-        self.job = {'status': 'idle', 'progress': 0, 'message': '请选择已经导出的集锦'}
+        self.job = {'status': 'idle', 'progress': 0, 'message': '选择已导出集锦，或直接导入剪辑好的视频'}
 
     def snapshot(self):
         with self.lock:
-            return {'files': exported_videos(), 'source': self.info, 'events': self.events, 'analyzed': self.analyzed,
+            return {'files': exported_videos(), 'imports': imported_videos(), 'source': self.info, 'events': self.events,
+                    'preview': bool(self.preview and self.preview.is_file()), 'analyzed': self.analyzed,
                     'cuts': self.cuts, 'job': self.job.copy(), 'output': str(self.output) if self.output else None,
                     'output_subtitle': bool(self.output and self.output.with_suffix('.srt').is_file())}
 
@@ -386,24 +449,85 @@ class HighlightProject:
             self.job = {'status': 'error', 'progress': 0, 'message': str(error)}
 
     def start(self, filename, force=False):
+        if filename not in exported_videos():
+            raise ValueError('请选择已导出的集锦视频')
+        self.start_path(media.EXPORTS / filename, force)
+
+    def start_path(self, path, force=False):
+        path = checked_video_path(path)
         with self.lock:
             if self.job['status'] == 'running':
                 raise ValueError('请等待当前集锦任务结束')
-            if filename not in exported_videos():
-                raise ValueError('请选择已导出的集锦视频')
-            self.info = self.folder = self.output = None
-            self.events = []
-            self.analyzed = False
-            self.job = {'status': 'running', 'progress': 0, 'message': '正在读取集锦视频'}
-        threading.Thread(target=self.prepare, args=(filename, force), daemon=True).start()
+            self.begin(path, force)
 
-    def prepare(self, filename, force):
+    def begin(self, path, force=False):
+        self.info = self.folder = self.output = self.preview = None
+        self.events = []
+        self.analyzed = False
+        self.job = {'status': 'running', 'progress': 0, 'message': '正在读取剪辑视频'}
+        threading.Thread(target=self.prepare, args=(path, force), daemon=True).start()
+
+    def receive_upload(self, filename, stream, length):
+        if Path(filename).name != filename or '\\' in filename or Path(filename).suffix.lower() not in VIDEO_EXTENSIONS:
+            raise ValueError('请选择 MP4、MOV 或 M4V 视频文件')
+        if length <= 0:
+            raise ValueError('视频文件为空')
+        with self.lock:
+            if self.job['status'] == 'running':
+                raise ValueError('请等待当前集锦任务结束')
+            self.job = {'status': 'running', 'progress': 0, 'message': '正在将视频保存到本机'}
+        directory = media.CACHE / 'uploaded-highlights'
+        temporary = None
         try:
-            info = media.probe(media.EXPORTS / filename)
+            directory.mkdir(parents=True, exist_ok=True)
+            digest = hashlib.sha256()
+            remaining = length
+            with tempfile.NamedTemporaryFile(dir=directory, delete=False) as output:
+                temporary = Path(output.name)
+                while remaining:
+                    block = stream.read(min(remaining, 1024 * 1024))
+                    if not block:
+                        raise ValueError('视频传输中断，请重新选择文件')
+                    output.write(block)
+                    digest.update(block)
+                    remaining -= len(block)
+                    self.progress(1 - remaining / length, '正在将视频保存到本机')
+            media.probe(temporary)
+            folder = directory / digest.hexdigest()
+            folder.mkdir(exist_ok=True)
+            path = folder / filename
+            if not path.is_file() or path.stat().st_size != length:
+                temporary.replace(path)
+            with self.lock:
+                self.begin(path)
+        except Exception as error:
+            self.fail(error)
+            raise ValueError(f'导入视频失败：{error}') from error
+        finally:
+            if temporary:
+                temporary.unlink(missing_ok=True)
+
+    def prepare(self, path, force):
+        try:
+            info = media.probe(path)
             folder = media.cache_for(info)
+            original = Path(info['path'])
+            external = original.parent != media.EXPORTS.resolve()
+            with self.lock:
+                self.info, self.folder = info, folder
+                if external:
+                    register_import(original)
+            if external or original.suffix.lower() != '.mp4':
+                self.progress(.01, '正在生成兼容浏览器的特写预览')
+                preview = media.preview_video(info, folder, lambda value: self.progress(.01 + .09 * value, '正在生成兼容浏览器的特写预览'))
+            else:
+                preview = original
+            with self.lock:
+                self.preview = preview
+            self.progress(.12, '正在查找剪辑视频中的原有切点')
             cuts = cut_times(info, folder)
             with self.lock:
-                self.info, self.folder, self.cuts = info, folder, cuts
+                self.cuts = cuts
             saved_path = folder / 'closeup-edits.json'
             if saved_path.is_file() and not force:
                 saved = json.loads(saved_path.read_text())
@@ -415,7 +539,7 @@ class HighlightProject:
                     self.analyzed = True
                     self.job = {'status': 'ready', 'progress': 1, 'message': '已恢复集锦特写记录'}
                 return
-            frames = pose_frames(info, folder, self.progress)
+            frames = pose_frames(info, folder, lambda value, message: self.progress(.15 + .83 * value, message))
             self.progress(.94, '正在复查庆祝和舞动，过滤普通击球及走位')
             events = validate_events(candidates(frames, info, cuts), info['duration'])
             with self.lock:

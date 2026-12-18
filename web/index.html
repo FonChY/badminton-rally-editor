@@ -9,7 +9,7 @@
 <body>
   <header class="topbar">
     <div class="brand"><span class="brand-mark">羽</span><div><h1>羽毛球回合剪辑器</h1><span class="subtitle">本地视频工作台</span></div></div>
-    <div class="top-actions"><span id="save-status" class="muted">本地保存</span><button id="export" class="primary" disabled>导出 MP4 <span>↗</span></button></div>
+    <div class="top-actions"><a class="closeup-jump" href="#closeup-title">单独找特写</a><span id="save-status" class="muted">本地保存</span><button id="export" class="primary" disabled>导出 MP4 <span>↗</span></button></div>
   </header>
   <main>
     <section class="source-bar">
@@ -51,8 +51,10 @@
         </section>
         <section class="closeup-panel" aria-labelledby="closeup-title">
           <div class="section-heading"><h3 id="closeup-title">集锦精彩特写</h3><span id="closeup-count" class="count">未分析</span></div>
-          <div class="closeup-source"><label for="closeup-source">已导出的集锦</label><select id="closeup-source"></select><button id="analyze-closeup" disabled>分析集锦</button></div>
-          <p id="closeup-status" class="subtitle-detail">寻找明显庆祝、跳跃或舞动，使用原集锦画面生成特写。</p>
+          <div class="closeup-import"><button id="upload-closeup">选择剪辑好的视频并分析</button><input id="closeup-file" type="file" accept=".mp4,.mov,.m4v,video/mp4,video/quicktime" hidden><span class="muted">MP4 / MOV / M4V · 本地处理</span></div>
+          <div class="closeup-source"><label for="closeup-path">本地视频路径</label><input id="closeup-path" type="text" placeholder="/Users/…/剪辑好的视频.mp4"><button id="analyze-closeup-path">直接分析</button></div>
+          <div class="closeup-source"><label for="closeup-source">已导出 / 导入</label><select id="closeup-source"></select><button id="analyze-closeup" disabled>分析集锦</button></div>
+          <p id="closeup-status" class="subtitle-detail">选择已剪辑的视频，单独寻找明显庆祝、跳跃或舞动。</p>
           <progress id="closeup-progress" max="1" hidden></progress>
           <div id="closeup-editor" hidden>
             <div id="closeup-stage" class="closeup-stage"><video id="closeup-video" controls playsinline preload="metadata"></video><div id="closeup-crop" hidden></div><div id="closeup-pick" hidden>点击画面设置特写中心</div></div>

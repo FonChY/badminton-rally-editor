@@ -847,9 +847,10 @@ video::cue { color:white; background:rgba(0,0,0,.72); font-family:sans-serif; }
 }
 
 .closeup-panel { padding:16px 19px; border-top:1px solid var(--line); }
-.closeup-source,.closeup-transport { display:flex; align-items:center; flex-wrap:wrap; gap:8px; margin-top:12px; }
+.closeup-source,.closeup-transport,.closeup-import { display:flex; align-items:center; flex-wrap:wrap; gap:8px; margin-top:12px; }
 .closeup-source label { color:var(--muted); font-size:12px; }
-.closeup-source select { flex:1; min-width:130px; max-width:100%; }
+.closeup-source select,.closeup-source input { flex:1; min-width:130px; max-width:100%; }
+.closeup-jump { font-size:12px; }
 .closeup-stage { position:relative; overflow:hidden; width:100%; aspect-ratio:16/9; background:#080c0a; border-radius:6px; margin-top:12px; }
 .closeup-stage video { width:100%; height:100%; object-fit:contain; transform-origin:center; }
 #closeup-crop { position:absolute; border:2px solid var(--accent); box-shadow:0 0 0 2000px #0003; pointer-events:none; }
