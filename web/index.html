@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>羽毛球回合剪辑器</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand"><span class="brand-mark">羽</span><div><h1>羽毛球回合剪辑器</h1><span class="subtitle">本地视频工作台</span></div></div>
+    <div class="top-actions"><span id="save-status" class="muted">本地保存</span><button id="export" class="primary" disabled>导出 MP4 <span>↗</span></button></div>
+  </header>
+  <main>
+    <section class="source-bar">
+      <label for="source">原视频</label><input id="source" type="text" placeholder="输入视频的本地路径，例如 /Users/…/match.mov"><button id="import">导入并分析</button>
+    </section>
+    <section class="status-bar" aria-live="polite"><span id="status-dot"></span><span id="status-message">正在连接工作台…</span><div id="progress-wrap" hidden><progress id="progress" max="1"></progress><span id="progress-label"></span></div></section>
+    <section class="workspace">
+      <div class="editor">
+        <div class="panel-title"><div><span class="eyebrow">视频预览</span><h2 id="filename">选择视频开始</h2></div><span id="video-info" class="meta"></span></div>
+        <div class="video-stage"><video id="video" controls playsinline preload="metadata"></video><div id="empty-video">导入比赛视频后在这里预览</div></div>
+        <div class="transport">
+          <button id="previous" title="上一个片段" disabled>⏮</button><button id="play-clip" disabled>▶ 播放当前片段</button><button id="next" title="下一个片段" disabled>⏭</button>
+          <button id="play-all" disabled>▶ 连续预览保留段</button><span class="spacer"></span><span id="play-time" class="timecode">00:00.0 / 00:00.0</span>
+        </div>
+        <div class="timeline-panel">
+          <div class="timeline-heading"><h3>原始时间轴</h3><div class="legend"><span><i class="kept"></i>保留</span><span><i class="removed"></i>删减</span></div></div>
+          <div id="timeline" tabindex="0" role="slider" aria-label="视频时间轴" aria-valuemin="0" aria-valuemax="0" aria-valuenow="0">
+            <div id="ticks"></div><div id="track"></div><div id="playhead"></div>
+          </div>
+          <div class="timeline-footer"><span>点击时间轴跳转，选择绿色片段进行编辑</span><button id="add" disabled>＋ 从播放头添加</button></div>
+        </div>
+        <div class="stats">
+          <div><span>原片时长</span><strong id="total">—</strong></div><div><span>保留时长</span><strong id="kept-time">—</strong></div><div><span>删减时长</span><strong id="cut-time">—</strong></div><div><span>候选片段</span><strong id="clip-count">0</strong></div>
+        </div>
+        <div id="output-box" hidden><div><strong>剪辑视频已生成</strong><p id="output-path"></p></div><a id="download" href="/export">下载 MP4 ↓</a></div>
+      </div>
+      <aside class="side">
+        <section class="detect-panel">
+          <div class="section-heading"><h3>回合识别</h3><span id="sensitivity-value" class="value">75%</span></div>
+          <label for="sensitivity">识别灵敏度</label><input id="sensitivity" type="range" min="0" max="100" value="75"><div class="range-ends"><span>精简</span><span>多保留</span></div>
+          <div class="pad-grid"><label>回合前缓冲（秒）<input id="pre" type="number" min="0" max="5" step="0.25" value="1.25"></label><label>回合后缓冲（秒）<input id="post" type="number" min="0" max="5" step="0.25" value="1"></label></div>
+          <button id="redetect" class="wide" disabled>重新识别片段</button>
+        </section>
+        <section class="clip-panel">
+          <div class="section-heading clip-heading"><h3>保留片段</h3><span id="list-count" class="count">0 个</span></div>
+          <div id="clip-list" class="clip-list"><div class="empty-list">识别完成后，候选片段会显示在此处。</div></div>
+          <div id="clip-edit" hidden>
+            <div class="section-heading"><h3 id="selected-title">片段编辑</h3><button id="delete" class="danger" title="删除此片段">删除</button></div>
+            <div class="pad-grid"><label>开始（秒）<input id="start" type="number" step="0.125" min="0"></label><label>结束（秒）<input id="end" type="number" step="0.125" min="0"></label></div>
+            <div class="pad-grid"><button id="set-start">播放头设为起点</button><button id="set-end">播放头设为终点</button></div>
+            <button id="apply" class="wide">保存边界</button>
+          </div>
+        </section>
+      </aside>
+    </section>
+  </main>
+  <div id="toast" role="status" hidden></div>
+  <script src="/app.js"></script>
+</body>
+</html>

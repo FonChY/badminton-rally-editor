@@ -1,0 +1,308 @@
+'use strict';
+const $ = id => document.getElementById(id);
+const video = $('video');
+let state = {source: null, clips: [], params: {}, job: {}, preview: false};
+let selected = -1;
+let previewKey = '';
+let playback = null;
+let requesting = false;
+let polling = true;
+let toastTimer;
+
+function time(seconds, precision = false) {
+  const value = Math.max(0, Number(seconds) || 0);
+  const rounded = precision ? Math.round(value * 10) / 10 : Math.floor(value);
+  const minutes = Math.floor(rounded / 60);
+  const rest = rounded - minutes * 60;
+  return String(minutes).padStart(2, '0') + ':' + (precision ? rest.toFixed(1).padStart(4, '0') : String(Math.floor(rest)).padStart(2, '0'));
+}
+function duration() { return state.source?.duration || 0; }
+function activeClip() { return state.clips[selected]; }
+function isBusy() { return requesting || state.job.status === 'running'; }
+function ready() { return state.analyzed && state.preview && ['ready', 'error'].includes(state.job.status); }
+function toast(message) {
+  $('toast').textContent = message;
+  $('toast').hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { $('toast').hidden = true; }, 4200);
+}
+async function request(route, payload) {
+  const response = await fetch(route, payload ? {
+    method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(payload)
+  } : {cache: 'no-store'});
+  const result = await response.json();
+  if (!response.ok) throw new Error(result.error || '请求失败');
+  return result;
+}
+async function perform(route, payload, preferredSelection = selected) {
+  if (isBusy()) return;
+  requesting = true;
+  updateControls();
+  try {
+    const result = await request(route, payload);
+    selected = preferredSelection;
+    applyState(result);
+    polling = result.job.status === 'running';
+  } catch (error) { toast(error.message); }
+  finally { requesting = false; updateControls(); }
+}
+function applyState(next) {
+  const changedSource = next.source?.path !== state.source?.path;
+  state = next;
+  if (changedSource) {
+    selected = -1;
+    playback = null;
+    if (state.source) $('source').value = state.source.path;
+  }
+  if (state.source) {
+    $('filename').textContent = state.source.name;
+    $('video-info').textContent = `${state.source.width} × ${state.source.height}  ·  ${time(duration())}`;
+  } else {
+    $('filename').textContent = '选择视频开始';
+    $('video-info').textContent = '';
+  }
+  const key = state.preview && state.source ? state.source.path : '';
+  if (key !== previewKey) {
+    previewKey = key;
+    video.pause();
+    if (key) video.src = '/preview?source=' + encodeURIComponent(key);
+    else { video.removeAttribute('src'); video.load(); }
+  }
+  $('empty-video').hidden = !!key;
+  if (!requesting || changedSource) {
+    $('sensitivity').value = Math.round((state.params.sensitivity ?? .75) * 100);
+    $('pre').value = state.params.pre ?? 1.25;
+    $('post').value = state.params.post ?? 1;
+  }
+  $('sensitivity-value').textContent = $('sensitivity').value + '%';
+  if (state.clips.length) selected = Math.min(Math.max(selected, 0), state.clips.length - 1);
+  else selected = -1;
+  render();
+}
+function updateControls() {
+  const busy = isBusy();
+  const available = ready() && !busy;
+  $('import').disabled = busy;
+  $('source').disabled = busy;
+  ['sensitivity', 'pre', 'post'].forEach(id => { $(id).disabled = busy; });
+  ['redetect', 'add'].forEach(id => { $(id).disabled = !available; });
+  ['export', 'play-all', 'play-clip', 'previous', 'next', 'delete', 'apply', 'set-start', 'set-end', 'start', 'end'].forEach(id => {
+    $(id).disabled = !available || !state.clips.length;
+  });
+  $('previous').disabled ||= selected <= 0;
+  $('next').disabled ||= selected >= state.clips.length - 1;
+  $('save-status').textContent = requesting ? '正在保存…' : '编辑记录自动保存';
+}
+function render() {
+  const job = state.job;
+  $('status-dot').className = job.status || '';
+  $('status-message').textContent = job.message || '正在连接工作台…';
+  $('status-message').classList.toggle('error', job.status === 'error');
+  $('progress-wrap').hidden = job.status !== 'running';
+  $('progress').value = job.progress || 0;
+  $('progress-label').textContent = Math.round((job.progress || 0) * 100) + '%';
+  $('output-box').hidden = !state.output;
+  $('output-path').textContent = state.output || '';
+  const kept = state.clips.reduce((sum, clip) => sum + clip.end - clip.start, 0);
+  $('total').textContent = duration() ? time(duration()) : '—';
+  $('kept-time').textContent = duration() ? time(kept) : '—';
+  $('cut-time').textContent = duration() ? time(Math.max(0, duration() - kept)) : '—';
+  $('clip-count').textContent = state.clips.length;
+  $('list-count').textContent = state.clips.length + ' 个';
+  drawTimeline();
+  drawList();
+  drawEdit();
+  updateControls();
+  updatePlayhead();
+}
+function drawTimeline() {
+  const track = $('track');
+  const ticks = $('ticks');
+  track.replaceChildren();
+  ticks.replaceChildren();
+  const total = duration();
+  $('timeline').setAttribute('aria-valuemax', total);
+  if (!total) return;
+  for (let index = 0; index <= 6; index++) {
+    const tick = document.createElement('span');
+    tick.className = 'tick';
+    tick.style.left = `${index / 6 * 100}%`;
+    tick.textContent = time(total * index / 6);
+    ticks.append(tick);
+  }
+  state.clips.forEach((clip, index) => {
+    const segment = document.createElement('div');
+    segment.className = 'segment' + (selected === index ? ' selected' : '');
+    segment.style.left = `${clip.start / total * 100}%`;
+    segment.style.width = `${(clip.end - clip.start) / total * 100}%`;
+    segment.title = `片段 ${index + 1} · ${time(clip.start, true)} – ${time(clip.end, true)}`;
+    segment.addEventListener('click', event => {
+      event.stopPropagation();
+      select(index, true);
+    });
+    track.append(segment);
+  });
+}
+function drawList() {
+  const list = $('clip-list');
+  const oldScroll = list.scrollTop;
+  list.replaceChildren();
+  if (!state.clips.length) {
+    const empty = document.createElement('div');
+    empty.className = 'empty-list';
+    empty.textContent = ready() ? '暂无保留片段，可从时间轴手动添加。' : '识别完成后，候选片段会显示在此处。';
+    list.append(empty);
+    return;
+  }
+  state.clips.forEach((clip, index) => {
+    const row = document.createElement('button');
+    row.className = 'clip-row' + (selected === index ? ' selected' : '');
+    row.dataset.index = index;
+    row.title = `定位到片段 ${index + 1}`;
+    const number = document.createElement('span');
+    const range = document.createElement('span');
+    const length = document.createElement('span');
+    number.className = 'clip-number'; number.textContent = String(index + 1).padStart(2, '0');
+    range.className = 'clip-range'; range.textContent = `${time(clip.start, true)} – ${time(clip.end, true)}`;
+    length.className = 'clip-duration'; length.textContent = `${(clip.end - clip.start).toFixed(1)}s`;
+    row.append(number, range, length);
+    row.addEventListener('click', () => select(index, true));
+    list.append(row);
+  });
+  list.scrollTop = oldScroll;
+}
+function drawEdit() {
+  const clip = activeClip();
+  $('clip-edit').hidden = !clip;
+  if (!clip) return;
+  $('selected-title').textContent = `编辑片段 ${String(selected + 1).padStart(2, '0')}`;
+  $('start').value = clip.start.toFixed(3).replace(/0+$/, '').replace(/\.$/, '');
+  $('end').value = clip.end.toFixed(3).replace(/0+$/, '').replace(/\.$/, '');
+  $('start').max = duration();
+  $('end').max = duration();
+}
+function seek(value) {
+  if (!previewKey) return;
+  video.currentTime = Math.min(Math.max(0, value), duration());
+  updatePlayhead();
+}
+function select(index, jump) {
+  if (index < 0 || index >= state.clips.length) return;
+  selected = index;
+  if (jump) {
+    playback = null;
+    video.pause();
+    seek(activeClip().start);
+  }
+  drawTimeline(); drawList(); drawEdit(); updateControls();
+  const list = $('clip-list');
+  const row = list.querySelector('.selected');
+  if (row) {
+    const bounds = list.getBoundingClientRect();
+    const item = row.getBoundingClientRect();
+    if (item.bottom > bounds.bottom) list.scrollTop += item.bottom - bounds.bottom;
+    if (item.top < bounds.top) list.scrollTop -= bounds.top - item.top;
+  }
+}
+function updatePlayhead() {
+  const current = video.currentTime || 0;
+  $('playhead').style.left = `${duration() ? Math.min(current / duration() * 100, 100) : 0}%`;
+  $('play-time').textContent = `${time(current, true)} / ${time(duration(), true)}`;
+  $('timeline').setAttribute('aria-valuenow', current.toFixed(2));
+}
+async function play(index, mode) {
+  if (!state.clips[index]) return;
+  select(index, false);
+  playback = mode;
+  seek(activeClip().start);
+  try { await video.play(); } catch (error) { playback = null; toast('无法播放预览：' + error.message); }
+}
+video.addEventListener('timeupdate', () => {
+  updatePlayhead();
+  if (!playback || !activeClip() || video.currentTime < activeClip().end - .03) return;
+  if (playback === 'all' && selected < state.clips.length - 1) play(selected + 1, 'all');
+  else { playback = null; video.pause(); seek(activeClip().end); }
+});
+video.addEventListener('loadedmetadata', updatePlayhead);
+video.addEventListener('error', () => { if (previewKey) toast('浏览器无法播放预览文件，请重新导入视频。'); });
+$('timeline').addEventListener('click', event => {
+  if (!duration()) return;
+  playback = null;
+  const rect = $('timeline').getBoundingClientRect();
+  seek((event.clientX - rect.left) / rect.width * duration());
+});
+$('timeline').addEventListener('keydown', event => {
+  if (!['ArrowLeft', 'ArrowRight'].includes(event.key)) return;
+  event.preventDefault();
+  playback = null;
+  seek(video.currentTime + (event.key === 'ArrowRight' ? 1 : -1) * (event.shiftKey ? 5 : .25));
+});
+$('previous').addEventListener('click', () => select(selected - 1, true));
+$('next').addEventListener('click', () => select(selected + 1, true));
+$('play-clip').addEventListener('click', () => play(selected, 'single'));
+$('play-all').addEventListener('click', () => play(0, 'all'));
+$('sensitivity').addEventListener('input', () => { $('sensitivity-value').textContent = $('sensitivity').value + '%'; });
+$('import').addEventListener('click', () => {
+  const path = $('source').value.trim();
+  if (!path) { toast('请输入本地视频路径'); return; }
+  playback = null; video.pause();
+  perform('/api/source', {path}, -1);
+});
+$('source').addEventListener('keydown', event => { if (event.key === 'Enter') $('import').click(); });
+$('redetect').addEventListener('click', () => {
+  if (state.clips.length && !confirm('重新识别会覆盖当前片段和手动边界，继续吗？')) return;
+  playback = null; video.pause();
+  perform('/api/detect', {sensitivity: Number($('sensitivity').value) / 100, pre: Number($('pre').value), post: Number($('post').value)}, 0);
+});
+function saveClips(clips, index) {
+  playback = null;
+  return perform('/api/edits', {clips}, index);
+}
+function editBoundaries() {
+  if (!activeClip()) return;
+  const start = Number($('start').value), end = Number($('end').value);
+  if (!$('start').value || !$('end').value || start < 0 || end > duration() + .001 || end - start < .1) {
+    toast('请填写有效的开始和结束时间，片段至少 0.1 秒'); return;
+  }
+  const clips = state.clips.map((clip, index) => index === selected ? {start, end} : {...clip});
+  if (selected > 0 && start < clips[selected - 1].end || selected < clips.length - 1 && end > clips[selected + 1].start) {
+    toast('边界与相邻片段重叠，请重新调整'); return;
+  }
+  saveClips(clips, selected);
+}
+$('apply').addEventListener('click', editBoundaries);
+$('start').addEventListener('keydown', event => { if (event.key === 'Enter') editBoundaries(); });
+$('end').addEventListener('keydown', event => { if (event.key === 'Enter') editBoundaries(); });
+$('set-start').addEventListener('click', () => { $('start').value = video.currentTime.toFixed(3); editBoundaries(); });
+$('set-end').addEventListener('click', () => { $('end').value = video.currentTime.toFixed(3); editBoundaries(); });
+$('delete').addEventListener('click', () => {
+  const clips = state.clips.filter((_, index) => index !== selected);
+  saveClips(clips, Math.min(selected, clips.length - 1));
+});
+$('add').addEventListener('click', () => {
+  const start = Math.min(video.currentTime, duration());
+  const overlap = state.clips.findIndex(clip => clip.start <= start && start < clip.end);
+  if (overlap >= 0) { select(overlap, false); toast('播放头已处于保留片段'); return; }
+  const index = state.clips.findIndex(clip => clip.start > start);
+  const upper = index < 0 ? duration() : state.clips[index].start;
+  const end = Math.min(start + 5, upper);
+  if (end - start < .1) { toast('剩余空间不足 0.1 秒'); return; }
+  const clips = [...state.clips];
+  const position = index < 0 ? clips.length : index;
+  clips.splice(position, 0, {start, end});
+  saveClips(clips, position);
+});
+$('export').addEventListener('click', () => {
+  playback = null; video.pause();
+  perform('/api/export', {clips: state.clips});
+});
+async function poll() {
+  if (!polling || requesting) return;
+  try {
+    const next = await request('/api/state');
+    applyState(next);
+    polling = next.job.status === 'running';
+  } catch (error) { $('status-message').textContent = '连接本地服务失败，正在重试…'; }
+}
+poll();
+setInterval(poll, 800);
