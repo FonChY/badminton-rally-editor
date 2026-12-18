@@ -39,6 +39,19 @@ def validated_clips(raw, duration):
     return clips
 
 
+def compare_clips(current, automatic):
+    current_length = sum(clip['end'] - clip['start'] for clip in current)
+    automatic_length = sum(clip['end'] - clip['start'] for clip in automatic)
+    overlap = sum(max(0, min(left['end'], right['end']) - max(left['start'], right['start']))
+                  for left in current for right in automatic)
+    union = current_length + automatic_length - overlap
+    return {'automatic_length': round(automatic_length, 3),
+            'current_only': round(max(0, current_length - overlap), 3),
+            'automatic_only': round(max(0, automatic_length - overlap), 3),
+            'overlap': round(overlap, 3),
+            'iou': overlap / union if union else 1.0}
+
+
 class Project:
     def __init__(self):
         self.lock = threading.RLock()
@@ -46,6 +59,7 @@ class Project:
         self.folder = None
         self.features = None
         self.clips = []
+        self.automatic = []
         self.params = DEFAULT_PARAMS.copy()
         self.job = {'status': 'idle', 'progress': 0, 'message': '请选择原视频'}
         self.output = None
@@ -63,6 +77,8 @@ class Project:
             return {'source': self.info, 'clips': self.clips, 'params': self.params, 'job': self.job.copy(),
                     'preview': bool(self.folder and (self.folder / 'preview.mp4').exists()),
                     'analyzed': self.features is not None,
+                    'automatic': self.automatic,
+                    'comparison': compare_clips(self.clips, self.automatic),
                     'output': str(self.output) if self.output else None}
 
     def start(self, source):
@@ -71,6 +87,7 @@ class Project:
                 raise ValueError('请等待当前任务结束')
             self.info = self.folder = self.features = self.output = None
             self.clips = []
+            self.automatic = []
             self.params = DEFAULT_PARAMS.copy()
             self.job = {'status': 'running', 'progress': 0, 'message': '正在读取原视频'}
         threading.Thread(target=self.prepare, args=(source,), daemon=True).start()
@@ -87,9 +104,15 @@ class Project:
             self.update(.45, '正在分析球场运动与击球声')
             if feature_path.exists():
                 features = json.loads(feature_path.read_text())
+                if features.get('version') != detector.FEATURE_VERSION:
+                    self.update(.45, '正在分析发球准备与羽毛球轨迹候选')
+                    features = detector.enrich(features, preview,
+                        lambda value: self.update(.45 + value * .54, '正在分析发球准备与羽毛球轨迹候选'),
+                        info['has_audio'])
+                    media.atomic_json(feature_path, features)
             else:
                 features = detector.extract(preview, info['duration'], info['has_audio'],
-                                            lambda value: self.update(.45 + value * .54, '正在分析球场运动与击球声'))
+                                            lambda value: self.update(.45 + value * .54, '正在分析球场运动、击球声与轨迹候选'))
                 media.atomic_json(feature_path, features)
             with self.lock:
                 self.features = features
@@ -101,6 +124,14 @@ class Project:
                 else:
                     self.clips = detector.detect(features, info['duration'], **self.params)
                     self.save()
+                self.automatic = detector.detect(features, info['duration'], **self.params)
+                export_path = folder / 'last-export.json'
+                if export_path.exists():
+                    saved_export = json.loads(export_path.read_text())
+                    output = Path(saved_export['output'])
+                    if saved_export['clips'] == self.clips and output.is_file():
+                        media.atomic_json(self.folder / 'last-export.json', {'clips': clips, 'output': str(output)})
+                self.output = output
                 self.job = {'status': 'ready', 'progress': 1, 'message': '可以预览、复核和导出片段'}
         except Exception as error:
             self.fail(error)
@@ -115,11 +146,20 @@ class Project:
     def redetect(self, params):
         with self.lock:
             self.require_ready()
-            self.params = validated_params(params)
-            self.clips = detector.detect(self.features, self.info['duration'], **self.params)
+            updated_params = validated_params(params)
+            media.atomic_json(self.folder / 'previous-edits.json', {'clips': self.clips, 'params': self.params})
+            self.params = updated_params
+            self.automatic = detector.detect(self.features, self.info['duration'], **self.params)
+            self.clips = [clip.copy() for clip in self.automatic]
             self.save()
             self.output = None
             self.job = {'status': 'ready', 'progress': 1, 'message': '已重新生成候选片段'}
+
+    def compare(self, params):
+        with self.lock:
+            self.require_ready()
+            self.automatic = detector.detect(self.features, self.info['duration'], **validated_params(params))
+            return '已更新自动候选对比，当前保留片段仍已保存'
 
     def edit(self, clips):
         with self.lock:
@@ -127,6 +167,36 @@ class Project:
             self.clips = validated_clips(clips, self.info['duration'])
             self.save()
             self.output = None
+
+    def edit_boundary(self, index, start, end):
+        with self.lock:
+            self.require_ready()
+            if not isinstance(index, int) or not 0 <= index < len(self.clips):
+                raise ValueError('片段不存在，请重新选择')
+            updated = validated_clips([{'start': start, 'end': end}], self.info['duration'])[0]
+            if index and updated['start'] < self.clips[index - 1]['end']:
+                raise ValueError('开始时间与前一个片段重叠，请调整开始时间')
+            clips = [clip.copy() for clip in self.clips]
+            clips[index] = updated
+            shifted = removed = 0
+            if index + 1 < len(clips) and updated['end'] > clips[index + 1]['start']:
+                resume = round(updated['end'] + 1.0, 3)
+                while index + 1 < len(clips) and clips[index + 1]['start'] < resume:
+                    next_clip = clips[index + 1]
+                    if round(next_clip['end'] - resume, 3) < .1:
+                        clips.pop(index + 1)
+                        removed += 1
+                    else:
+                        next_clip['start'] = resume
+                        shifted = 1
+                        break
+            self.edit(clips)
+            messages = []
+            if shifted:
+                messages.append(f'下一片段起点已顺延至 {resume:.3f} 秒')
+            if removed:
+                messages.append(f'已移除 {removed} 个被覆盖或剩余不足 0.1 秒的片段')
+            return '；'.join(messages) or '边界已保存'
 
     def start_export(self, clips):
         with self.lock:
@@ -141,6 +211,7 @@ class Project:
         try:
             output = media.export_video(info, clips, self.update)
             with self.lock:
+                media.atomic_json(self.folder / 'last-export.json', {'clips': clips, 'output': str(output)})
                 self.output = output
                 self.job = {'status': 'ready', 'progress': 1, 'message': '已导出剪辑视频'}
         except Exception as error:
@@ -245,14 +316,19 @@ class Handler(BaseHTTPRequestHandler):
             value = json.loads(self.rfile.read(length))
             actions = {'/api/source': lambda: self.project.start(value['path']),
                        '/api/detect': lambda: self.project.redetect(value),
+                       '/api/compare': lambda: self.project.compare(value),
                        '/api/edits': lambda: self.project.edit(value['clips']),
+                       '/api/boundary': lambda: self.project.edit_boundary(value['index'], value['start'], value['end']),
                        '/api/export': lambda: self.project.start_export(value['clips'])}
             action = actions.get(self.path)
             if action is None:
                 self.send_error(404)
                 return
-            action()
-            self.respond_json(self.project.snapshot())
+            notice = action()
+            result = self.project.snapshot()
+            if notice:
+                result['notice'] = notice
+            self.respond_json(result)
         except (KeyError, TypeError, ValueError, OSError) as error:
             self.respond_json({'error': str(error)}, 400)
 

@@ -4,6 +4,9 @@ import math
 import statistics
 import subprocess
 
+import vision
+
+FEATURE_VERSION = 2
 FPS = 8
 WIDTH, HEIGHT = 192, 108
 
@@ -87,14 +90,19 @@ def audio_features(path, frames, has_audio):
 
 
 def extract(path, duration, has_audio, progress=lambda *_: None):
-    near, far = motion_features(path, lambda seconds: progress(min(.92, seconds / duration * .92)))
+    near, far = motion_features(path, lambda seconds: progress(min(.40, seconds / duration * .40)))
     if not near:
         raise RuntimeError('视频中没有可分析的画面')
-    progress(.94)
     audio = audio_features(path, len(near), has_audio)
-    progress(1)
-    return {'fps': FPS, 'near': [round(x, 5) for x in near],
-            'far': [round(x, 5) for x in far], 'audio': audio}
+    features = {'fps': FPS, 'near': [round(x, 5) for x in near],
+                'far': [round(x, 5) for x in far], 'audio': audio}
+    return enrich(features, path, lambda value: progress(.45 + value * .55), has_audio)
+
+
+def enrich(features, path, progress=lambda *_: None, has_audio=True):
+    """Upgrade the previous motion/audio cache without discarding saved edits."""
+    cues = vision.extract(path, len(features['near']), progress)
+    return {**features, **cues, 'version': FEATURE_VERSION, 'has_audio': has_audio}
 
 
 def runs(mask, max_gap):
@@ -109,45 +117,98 @@ def runs(mask, max_gap):
     return groups
 
 
+def quiet_spans(movement, spread, fps, threshold, spread_limit):
+    """Split play into bouts separated by a settled court."""
+    quiet = [level < threshold and zones < spread_limit for level, zones in zip(movement, spread)]
+    spans = []
+    start = 0
+    for first, last in runs(quiet, 0):
+        if (last - first + 1) / fps < .375:
+            continue
+        if first > start:
+            spans.append((start, first - 1))
+        start = last + 1
+    if start < len(movement):
+        spans.append((start, len(movement) - 1))
+    return spans
+
+
+def landing_boundary(landing, flight, strikes, audio, start, end, fps, strong_threshold):
+    """Use a landing candidate only after the last strong contact and flight decline."""
+    strong = [index for index in strikes if audio[index] >= strong_threshold]
+    if not strong:
+        return None
+    anchor = strong[-1]
+    for index in range(max(start + fps, anchor - 1), min(end + 1, anchor + fps * 4)):
+        if not landing[index]:
+            continue
+        before = sum(value > 0 for value in flight[max(start, index - fps):index + 1])
+        after = sum(value > 0 for value in flight[index + 1:index + fps + 1])
+        later = sum(value > 0 for value in flight[index + fps + 1:index + fps * 2 + 1])
+        if before >= 2 and after <= before and later <= before + 1:
+            return index / fps
+    return None
+
+
 def detect(features, duration, sensitivity=.75, pre=1.25, post=1.0):
     fps = features['fps']
     near = smooth(features['near'], 2)
     far = smooth(features['far'], 2)
+    if not near:
+        return []
     audio = features['audio']
+    has_audio = features.get('has_audio', any(audio))
+    spread = smooth(features.get('spread', [0.0] * len(near)), 2)
+    flight = features.get('flight', [0] * len(near))
+    landing = features.get('landing', [0] * len(near))
     near_scale = max(.002, percentile(near, .83))
     far_scale = max(.001, percentile(far, .83))
-    movement = [max(n / near_scale, f / far_scale) for n, f in zip(near, far)]
-    combined = [(.64 * n / near_scale + .36 * f / far_scale) for n, f in zip(near, far)]
-    # A transient is only considered when it is accompanied by nearby court motion.
-    audio_threshold = 4.2 - sensitivity * 2.3
-    motion_threshold = 1.08 - sensitivity * .55
-    active = [m > motion_threshold for m in combined]
-    impacts = [False] * len(near)
-    for index, peak in enumerate(audio):
-        if peak < audio_threshold:
-            continue
-        if max(movement[max(0, index - fps): index + fps + 1]) > motion_threshold * .65:
-            impacts[index] = True
-    # A rally is usually a chain of impacts or a sustained, vigorous movement burst.
-    support = [False] * len(near)
-    for first, last in runs(impacts, int(fps * 2.6)):
-        if last > first and last - first >= fps * .35:
-            for index in range(max(0, first - 2), min(len(support), last + 3)):
-                support[index] = True
-    for first, last in runs(active, int(fps * .60)):
-        length = (last - first + 1) / fps
-        peak = max(combined[first:last + 1])
-        if length >= 1.35 and (peak >= motion_threshold * 1.48 or any(impacts[first:last + 1])):
-            for index in range(first, last + 1):
-                support[index] = True
+    movement = [.64 * n / near_scale + .36 * f / far_scale for n, f in zip(near, far)]
+    # Sensitivity affects both the minimum activation and the evidence required.
+    adjustment = .75 - sensitivity
+    quiet_threshold = .45 + adjustment * .16
+    activity_threshold = .55 + adjustment * .45
+    vigorous_threshold = .80 + adjustment * .60
+    weak_threshold = .60 + adjustment * .45
+    impact_threshold = 2.4 + adjustment * 1.6
+    strong_threshold = impact_threshold + .8
     candidates = []
-    for first, last in runs(support, int(fps * 1.3)):
-        if (last - first + 1) / fps < 1.2:
+    for first, last in quiet_spans(movement, spread, fps, quiet_threshold, .30 + adjustment * .14):
+        if (last - first + 1) / fps < 1.0:
             continue
-        start = max(0, first / fps - pre)
-        end = min(duration, (last + 1) / fps + post)
-        if candidates and start <= candidates[-1]['end']:
-            candidates[-1]['end'] = round(end, 3)
+        active = [i for i in range(first, last + 1) if movement[i] >= activity_threshold]
+        if not active:
+            continue
+        start, end = active[0], active[-1]
+        if (end - start) / fps < .5:
+            continue
+        peak = max(movement[first:last + 1])
+        flight_ratio = sum(value > 0 for value in flight[start:end + 1]) / (end - start + 1)
+        settled_before = (min(movement[max(0, start - int(fps * 1.5)):start + 1]) < quiet_threshold)
+        # The visible court settling, then a localized action with a contact or
+        # short flight, acts as evidence of serve preparation and first shot.
+        strikes = [i for i in range(max(0, start - round(fps * .375)), min(len(audio), end + 5))
+                   if audio[i] >= impact_threshold and
+                   max(movement[max(0, i - fps // 2):i + fps // 2 + 1]) > activity_threshold * .65]
+        weak_serve = peak >= weak_threshold and settled_before and flight_ratio >= .50 + adjustment * .25
+        if has_audio:
+            if not strikes or (peak < vigorous_threshold and not weak_serve):
+                continue
+        elif peak < vigorous_threshold and not weak_serve:
+            continue
+        begin = max(0, start / fps - pre)
+        finish = min(duration, (end + 1) / fps + post)
+        if strikes:
+            # Footsteps and retrieving a shuttle can remain highly active after
+            # play. Allow a short flight after contact, followed by the chosen buffer.
+            finish = min(finish, max((strikes[-1] + 1) / fps + .5 + post, begin + 1.5))
+        touchdown = landing_boundary(landing, flight, strikes, audio, start, end, fps, strong_threshold)
+        if touchdown is not None:
+            finish = min(finish, touchdown + post)
+        if finish - begin < 1.2:
+            continue
+        if candidates and begin <= candidates[-1]['end']:
+            candidates[-1]['end'] = round(max(finish, candidates[-1]['end']), 3)
         else:
-            candidates.append({'start': round(start, 3), 'end': round(end, 3)})
+            candidates.append({'start': round(begin, 3), 'end': round(finish, 3)})
     return candidates

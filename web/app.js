@@ -8,6 +8,7 @@ let playback = null;
 let requesting = false;
 let polling = true;
 let toastTimer;
+let comparing = false;
 
 function time(seconds, precision = false) {
   const value = Math.max(0, Number(seconds) || 0);
@@ -42,6 +43,7 @@ async function perform(route, payload, preferredSelection = selected) {
     const result = await request(route, payload);
     selected = preferredSelection;
     applyState(result);
+    if (result.notice) toast(result.notice);
     polling = result.job.status === 'running';
   } catch (error) { toast(error.message); }
   finally { requesting = false; updateControls(); }
@@ -53,6 +55,7 @@ function applyState(next) {
   if (changedSource) {
     selected = -1;
     playback = null;
+    comparing = false;
     if (state.source) $('source').value = state.source.path;
   }
   if (state.source) {
@@ -87,7 +90,7 @@ function updateControls() {
   $('import').disabled = busy;
   $('source').disabled = busy;
   ['sensitivity', 'pre', 'post'].forEach(id => { $(id).disabled = busy; });
-  ['redetect', 'add'].forEach(id => { $(id).disabled = !available; });
+  ['redetect', 'compare', 'add'].forEach(id => { $(id).disabled = !available; });
   ['export', 'play-all', 'play-clip', 'previous', 'next', 'delete', 'apply', 'set-start', 'set-end', 'start', 'end'].forEach(id => {
     $(id).disabled = !available || !state.clips.length;
   });
@@ -111,6 +114,15 @@ function render() {
   $('cut-time').textContent = duration() ? time(Math.max(0, duration() - kept)) : '—';
   $('clip-count').textContent = state.clips.length;
   $('list-count').textContent = state.clips.length + ' 个';
+  $('comparison').hidden = !comparing;
+  $('auto-legend').hidden = !comparing;
+  $('auto-track').hidden = !comparing;
+  $('timeline').classList.toggle('comparing', comparing);
+  if (comparing && state.comparison) {
+    const c = state.comparison;
+    $('auto-summary').textContent = `新版 ${state.automatic.length} 段 · ${time(c.automatic_length, true)}`;
+    $('compare-summary').textContent = `自动多选 ${c.automatic_only.toFixed(1)} 秒 · 自动漏选 ${c.current_only.toFixed(1)} 秒 · 区间重合 ${Math.round(c.iou * 100)}%`;
+  }
   drawTimeline();
   drawList();
   drawEdit();
@@ -120,6 +132,8 @@ function render() {
 function drawTimeline() {
   const track = $('track');
   const ticks = $('ticks');
+  const autoTrack = $('auto-track');
+  autoTrack.replaceChildren();
   track.replaceChildren();
   ticks.replaceChildren();
   const total = duration();
@@ -144,6 +158,22 @@ function drawTimeline() {
     });
     track.append(segment);
   });
+  if (comparing) {
+    state.automatic.forEach((clip, index) => {
+      const segment = document.createElement('div');
+      segment.className = 'auto-segment';
+      segment.style.left = `${clip.start / total * 100}%`;
+      segment.style.width = `${(clip.end - clip.start) / total * 100}%`;
+      segment.title = `自动候选 ${index + 1} · ${time(clip.start, true)} – ${time(clip.end, true)}`;
+      segment.addEventListener('click', event => {
+        event.stopPropagation();
+        playback = null;
+        video.pause();
+        seek(clip.start);
+      });
+      autoTrack.append(segment);
+    });
+  }
 }
 function drawList() {
   const list = $('clip-list');
@@ -254,10 +284,22 @@ $('import').addEventListener('click', () => {
   perform('/api/source', {path}, -1);
 });
 $('source').addEventListener('keydown', event => { if (event.key === 'Enter') $('import').click(); });
+function detectionParams() {
+  return {sensitivity: Number($('sensitivity').value) / 100, pre: Number($('pre').value), post: Number($('post').value)};
+}
+$('close-compare').addEventListener('click', () => {
+  comparing = false;
+  render();
+});
+$('compare').addEventListener('click', () => {
+  comparing = true;
+  perform('/api/compare', detectionParams());
+});
 $('redetect').addEventListener('click', () => {
   if (state.clips.length && !confirm('重新识别会覆盖当前片段和手动边界，继续吗？')) return;
   playback = null; video.pause();
-  perform('/api/detect', {sensitivity: Number($('sensitivity').value) / 100, pre: Number($('pre').value), post: Number($('post').value)}, 0);
+  comparing = false;
+  perform('/api/detect', detectionParams(), 0);
 });
 function saveClips(clips, index) {
   playback = null;
@@ -269,11 +311,11 @@ function editBoundaries() {
   if (!$('start').value || !$('end').value || start < 0 || end > duration() + .001 || end - start < .1) {
     toast('请填写有效的开始和结束时间，片段至少 0.1 秒'); return;
   }
-  const clips = state.clips.map((clip, index) => index === selected ? {start, end} : {...clip});
-  if (selected > 0 && start < clips[selected - 1].end || selected < clips.length - 1 && end > clips[selected + 1].start) {
-    toast('边界与相邻片段重叠，请重新调整'); return;
+  if (selected > 0 && start < state.clips[selected - 1].end) {
+    toast('开始时间与上一片段重叠，请重新调整'); return;
   }
-  saveClips(clips, selected);
+  playback = null;
+  perform('/api/boundary', {index: selected, start, end}, selected);
 }
 $('apply').addEventListener('click', editBoundaries);
 $('start').addEventListener('keydown', event => { if (event.key === 'Enter') editBoundaries(); });

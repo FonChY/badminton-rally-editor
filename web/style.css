@@ -711,3 +711,67 @@ progress {
     max-height:none;
   }
 }
+
+.detect-actions {
+  display:grid;
+  grid-template-columns:1fr 1fr;
+  gap:8px;
+}
+
+.detect-actions button {
+  padding:9px 5px;
+  font-size:12px;
+}
+
+.comparison {
+  margin-top:11px;
+  padding:10px;
+  border:1px solid #41576a;
+  border-radius:6px;
+  color:#a7c7e0;
+  font-size:12px;
+  line-height:1.6;
+}
+
+.comparison strong,.comparison span {
+  display:block;
+}
+
+.automatic,.auto-segment {
+  background:#73a8e1;
+}
+
+#timeline.comparing {
+  height:98px;
+}
+
+#timeline.comparing #track {
+  bottom:32px;
+}
+
+#auto-track {
+  position:absolute;
+  inset:auto 0 6px;
+  height:20px;
+  background:#283747;
+  border-radius:4px;
+  overflow:hidden;
+}
+
+.auto-segment {
+  position:absolute;
+  top:0;
+  height:100%;
+  border:1px solid #253546;
+  cursor:pointer;
+  min-width:1px;
+}
+
+.auto-segment:hover {
+  background:#b2d6ff;
+}
+
+.comparison button {
+  padding:3px 7px;
+  font-size:11px;
+}
