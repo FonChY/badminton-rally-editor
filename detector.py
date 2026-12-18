@@ -7,7 +7,7 @@ import subprocess
 import presence
 import vision
 
-FEATURE_VERSION = 4
+FEATURE_VERSION = 5
 FPS = 8
 WIDTH, HEIGHT = 192, 108
 
@@ -418,4 +418,6 @@ def detect(features, duration, sensitivity=.75, pre=1.25, post=1.0):
     merged = merge_ranges(candidates, 1.0 + sensitivity * .35)
     recovery = recovery_spans(features, pauses, movement, audio, fps)
     separated = split_recoveries(merged, recovery, primary, movement, audio, fps, pre, post)
-    return [{'start': round(start, 3), 'end': round(end, 3)} for start, end in separated]
+    candidates = [{'start': round(start, 3), 'end': round(end, 3)} for start, end in separated]
+    from review import refine_candidates
+    return refine_candidates(features, candidates, duration, pre, post)

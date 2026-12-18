@@ -91,12 +91,13 @@ function updateControls() {
   $('source').disabled = busy;
   ['sensitivity', 'pre', 'post'].forEach(id => { $(id).disabled = busy; });
   ['redetect', 'compare', 'add'].forEach(id => { $(id).disabled = !available; });
-  ['export', 'play-all', 'play-clip', 'previous', 'next', 'delete', 'apply', 'set-start', 'set-end', 'start', 'end'].forEach(id => {
+  ['export', 'play-all', 'play-clip', 'previous', 'next', 'delete', 'apply', 'set-start', 'set-end', 'start', 'end', 'review'].forEach(id => {
     $(id).disabled = !available || !state.clips.length;
   });
   $('previous').disabled ||= selected <= 0;
   $('next').disabled ||= selected >= state.clips.length - 1;
   $('save-status').textContent = requesting ? '正在保存…' : '编辑记录自动保存';
+  drawReview();
 }
 function render() {
   const job = state.job;
@@ -196,7 +197,7 @@ function drawList() {
     const length = document.createElement('span');
     number.className = 'clip-number'; number.textContent = String(index + 1).padStart(2, '0');
     range.className = 'clip-range'; range.textContent = `${time(clip.start, true)} – ${time(clip.end, true)}`;
-    length.className = 'clip-duration'; length.textContent = `${(clip.end - clip.start).toFixed(1)}s`;
+    length.className = 'clip-duration' + (clip.end - clip.start >= 16 ? ' long-clip' : ''); length.textContent = `${(clip.end - clip.start).toFixed(1)}s`;
     row.append(number, range, length);
     row.addEventListener('click', () => select(index, true));
     list.append(row);
@@ -206,12 +207,35 @@ function drawList() {
 function drawEdit() {
   const clip = activeClip();
   $('clip-edit').hidden = !clip;
-  if (!clip) return;
+  if (!clip) { $('review-box').hidden = true; return; }
   $('selected-title').textContent = `编辑片段 ${String(selected + 1).padStart(2, '0')}`;
   $('start').value = clip.start.toFixed(3).replace(/0+$/, '').replace(/\.$/, '');
   $('end').value = clip.end.toFixed(3).replace(/0+$/, '').replace(/\.$/, '');
   $('start').max = duration();
   $('end').max = duration();
+  drawReview();
+}
+function drawReview() {
+  const result = state.review;
+  const visible = result && result.index === selected && activeClip() &&
+    result.original.start === activeClip().start && result.original.end === activeClip().end;
+  $('review-box').hidden = !visible;
+  if (!visible) return;
+  $('review-message').textContent = result.message;
+  const signals = result.signals;
+  $('review-signals').textContent = signals ? `快速移动 ${signals.fast_seconds} 秒 · 双侧运动 ${signals.two_side_seconds} 秒 · 疑似走位/静止 ${signals.recovery_seconds} 秒` : '';
+  const gaps = $('review-gaps');
+  gaps.replaceChildren();
+  result.gaps.forEach(gap => {
+    const button = document.createElement('button');
+    button.className = 'review-gap';
+    button.textContent = `检查 ${time(gap.start, true)} – ${time(gap.end, true)}`;
+    button.title = gap.reason;
+    button.addEventListener('click', () => { playback = null; video.pause(); seek(gap.start); });
+    gaps.append(button);
+  });
+  $('review-clips').textContent = '建议保留 ' + result.clips.map(clip => `${time(clip.start, true)}–${time(clip.end, true)}`).join('、');
+  $('apply-review').disabled = isBusy() || JSON.stringify(result.clips) === JSON.stringify([activeClip()]);
 }
 function seek(value) {
   if (!previewKey) return;
@@ -317,6 +341,22 @@ function editBoundaries() {
   playback = null;
   perform('/api/boundary', {index: selected, start, end}, selected);
 }
+$('review').addEventListener('click', () => {
+  playback = null;
+  video.pause();
+  perform('/api/review', {index: selected}, selected);
+});
+$('close-review').addEventListener('click', () => {
+  delete state.review;
+  drawReview();
+});
+$('apply-review').addEventListener('click', () => {
+  const result = state.review;
+  if (!result || result.index !== selected) return;
+  const clips = [...state.clips];
+  clips.splice(selected, 1, ...result.clips);
+  saveClips(clips, selected);
+});
 $('apply').addEventListener('click', editBoundaries);
 $('start').addEventListener('keydown', event => { if (event.key === 'Enter') editBoundaries(); });
 $('end').addEventListener('keydown', event => { if (event.key === 'Enter') editBoundaries(); });

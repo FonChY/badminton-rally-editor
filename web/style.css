@@ -775,3 +775,44 @@ progress {
   padding:3px 7px;
   font-size:11px;
 }
+
+.clip-duration.long-clip {
+  color:#f2ce83;
+}
+
+.review-button {
+  margin-top:8px;
+  border-color:#516c80;
+  color:#b8daef;
+}
+
+.review-box {
+  margin-top:12px;
+  padding:11px;
+  background:#1b292f;
+  border:1px solid #40596a;
+  border-radius:7px;
+  font-size:12px;
+  line-height:1.6;
+}
+
+.review-box p {
+  margin:8px 0;
+  color:#b7cbd7;
+}
+
+.review-box button {
+  font-size:11px;
+}
+
+.review-gap {
+  width:100%;
+  text-align:left;
+  margin:4px 0;
+  color:#f2ce83;
+}
+
+#review-clips {
+  color:#d3e5d0;
+  margin:9px 0;
+}

@@ -100,7 +100,7 @@ def side_boundary(frames):
     return (low + high) / 2 if high - low >= .09 else None
 
 
-def player_motion(boxes, fps):
+def player_motion(boxes, fps, side_split):
     """Track silhouettes and distinguish prolonged straight walking from reactive actions."""
     tracks = []
     active = {}
@@ -137,11 +137,12 @@ def player_motion(boxes, fps):
         active = {track_id: item for track_id, item in active.items() if index - item[0] <= 3}
         frame_tracks.append(current)
 
-    walking, reactive, tracked = [], [], []
+    walking, reactive, tracked, fast_players, moving_sides, still_players = [], [], [], [], [], []
     radius = max(3, round(fps * .625))
     aspect = WIDTH / HEIGHT
     for index, ids in enumerate(frame_tracks):
-        walks = reactions = reliable = 0
+        walks = reactions = reliable = fast = still = 0
+        sides = set()
         for track_id in ids:
             track = tracks[track_id]
             observed = [(i, track[i]) for i in range(index - radius, index + radius + 1) if i in track]
@@ -158,10 +159,32 @@ def player_motion(boxes, fps):
             height_change = (max(box[3] for _, box in observed) - min(box[3] for _, box in observed)) / height
             walks += .18 <= speed <= 1.7 and straightness >= .70
             reactions += speed > 1.7 or (height_change > .34 and straightness < .65)
+            # A short velocity window retains a lunge or rapid change of
+            # direction that disappears in the longer net displacement.
+            short_speeds = []
+            for earlier_index, earlier in observed:
+                if abs(earlier_index - index) > fps // 2:
+                    continue
+                later_index = earlier_index + max(2, round(fps * .375))
+                later = track.get(later_index)
+                if later is not None and abs(later_index - index) <= fps // 2:
+                    short_speeds.append(hypot((later[0] - earlier[0]) * aspect, later[1] - earlier[1]) *
+                                        fps / (later_index - earlier_index) / height)
+            peak = sorted(short_speeds)[int((len(short_speeds) - 1) * .75)] if short_speeds else speed
+            is_fast = peak >= .85
+            fast += is_fast
+            still += peak < .25 and height_change < .25
+            if is_fast or peak >= .50 or (height_change >= .30 and straightness < .65):
+                x, y, _, _ = track[index]
+                sides.add(y - .24 * x >= side_split)
         walking.append(walks)
         reactive.append(reactions)
         tracked.append(reliable)
-    return {'walking_players': walking, 'reactive_players': reactive, 'tracked_players': tracked}
+        fast_players.append(fast)
+        moving_sides.append(len(sides))
+        still_players.append(still)
+    return {'walking_players': walking, 'reactive_players': reactive, 'tracked_players': tracked,
+            'fast_players': fast_players, 'moving_sides': moving_sides, 'still_players': still_players}
 
 
 def extract(path, duration, frames, fps, progress=lambda *_: None):
@@ -190,7 +213,7 @@ def extract(path, duration, frames, fps, progress=lambda *_: None):
         quality.append(1)
     presence.extend([0] * (frames - len(presence)))
     quality.extend([0] * (frames - len(quality)))
-    motion = player_motion(boxes, fps)
+    motion = player_motion(boxes, fps, split)
     for values in motion.values():
         values.extend([0] * (frames - len(values)))
     progress(1)

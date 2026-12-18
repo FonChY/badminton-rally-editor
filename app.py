@@ -11,6 +11,7 @@ import webbrowser
 
 import detector
 import media
+import review
 
 DEFAULT_SOURCE = Path.home() / 'Downloads' / 'IMG_5747_20261217.MOV'
 WEB = media.ROOT / 'web'
@@ -159,6 +160,19 @@ class Project:
             self.require_ready()
             self.automatic = detector.detect(self.features, self.info['duration'], **validated_params(params))
             return '已更新自动候选对比，当前保留片段仍已保存'
+
+    def review_clip(self, index):
+        with self.lock:
+            self.require_ready()
+            if not isinstance(index, int) or not 0 <= index < len(self.clips):
+                raise ValueError('片段不存在，请重新选择')
+            clip = self.clips[index].copy()
+            lower = self.clips[index - 1]['end'] if index else 0
+            upper = self.clips[index + 1]['start'] if index + 1 < len(self.clips) else self.info['duration']
+            result = review.Review(self.features).review_clip(clip, self.params['pre'], self.params['post'], lower, upper)
+            result['index'] = index
+            result['original'] = clip
+            return result
 
     def edit(self, clips):
         with self.lock:
@@ -316,6 +330,7 @@ class Handler(BaseHTTPRequestHandler):
             actions = {'/api/source': lambda: self.project.start(value['path']),
                        '/api/detect': lambda: self.project.redetect(value),
                        '/api/compare': lambda: self.project.compare(value),
+                       '/api/review': lambda: self.project.review_clip(value['index']),
                        '/api/edits': lambda: self.project.edit(value['clips']),
                        '/api/boundary': lambda: self.project.edit_boundary(value['index'], value['start'], value['end']),
                        '/api/export': lambda: self.project.start_export(value['clips'])}
@@ -325,7 +340,9 @@ class Handler(BaseHTTPRequestHandler):
                 return
             notice = action()
             result = self.project.snapshot()
-            if notice:
+            if self.path == '/api/review':
+                result['review'] = notice
+            elif notice:
                 result['notice'] = notice
             self.respond_json(result)
         except (KeyError, TypeError, ValueError, OSError) as error:
