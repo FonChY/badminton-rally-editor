@@ -49,6 +49,23 @@
           <div id="subtitle-list" class="subtitle-list" hidden></div>
           <div class="subtitle-footer"><button id="add-subtitle" disabled>＋ 从播放头添加字幕</button><button id="save-subtitles" disabled>保存字幕修改</button><a id="download-srt" href="/subtitles" hidden>下载剪辑后的 SRT ↓</a></div>
         </section>
+        <section class="closeup-panel" aria-labelledby="closeup-title">
+          <div class="section-heading"><h3 id="closeup-title">集锦精彩特写</h3><span id="closeup-count" class="count">未分析</span></div>
+          <div class="closeup-source"><label for="closeup-source">已导出的集锦</label><select id="closeup-source"></select><button id="analyze-closeup" disabled>分析集锦</button></div>
+          <p id="closeup-status" class="subtitle-detail">寻找明显庆祝、跳跃或舞动，使用原集锦画面生成特写。</p>
+          <progress id="closeup-progress" max="1" hidden></progress>
+          <div id="closeup-editor" hidden>
+            <div id="closeup-stage" class="closeup-stage"><video id="closeup-video" controls playsinline preload="metadata"></video><div id="closeup-crop" hidden></div><div id="closeup-pick" hidden>点击画面设置特写中心</div></div>
+            <div class="closeup-transport"><span id="closeup-time" class="timecode">00:00.0</span><span class="spacer"></span><button id="preview-closeup" disabled>▶ 预览特写</button><button id="add-closeup">＋ 从播放头添加</button></div>
+            <div id="closeup-list" class="closeup-list"></div>
+            <div id="closeup-edit" hidden>
+              <div class="closeup-fields"><label>开始（秒）<input id="closeup-start" type="number" min="0" step=".05"></label><label>结束（秒）<input id="closeup-end" type="number" min="0" step=".05"></label><label>放大倍率<input id="closeup-zoom" type="number" min="1.1" max="3" step=".1"></label><label>中心 X（%）<input id="closeup-x" type="number" min="0" max="100" step="1"></label><label>中心 Y（%）<input id="closeup-y" type="number" min="0" max="100" step="1"></label></div>
+              <div class="closeup-transport"><button id="pick-closeup">画面选中心</button><button id="save-closeup">保存特写</button><button id="delete-closeup" class="closeup-delete">删除特写</button></div>
+            </div>
+            <div class="closeup-transport"><span class="spacer"></span><button id="render-closeups" class="primary" disabled>导出特写版 MP4</button></div>
+          </div>
+          <div id="closeup-output" class="closeup-output" hidden><div><strong>特写版已生成</strong><p id="closeup-output-path"></p></div><div class="output-actions"><a href="/highlight/export">下载特写 MP4 ↓</a><a id="closeup-output-srt" href="/highlight/subtitles" hidden>下载 SRT ↓</a></div></div>
+        </section>
       </div>
       <aside class="side">
         <section class="detect-panel">

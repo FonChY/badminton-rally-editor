@@ -13,6 +13,7 @@ import detector
 import media
 import review
 import subtitles
+import highlights
 
 DEFAULT_SOURCE = Path.home() / 'Downloads' / 'IMG_5747_20261217.MOV'
 WEB = media.ROOT / 'web'
@@ -69,6 +70,7 @@ class Project:
         self.cues = None
         self.subtitle_language = 'zh'
         self.subtitle_profile = 'distant'
+        self.highlight = highlights.HighlightProject()
 
     def update(self, progress, message):
         with self.lock:
@@ -89,7 +91,8 @@ class Project:
                     'output_subtitle': str(self.output_subtitle) if self.output_subtitle else None,
                     'subtitles': self.cues, 'subtitle_language': self.subtitle_language,
                     'subtitle_profile': self.subtitle_profile,
-                    'subtitle_burn_available': bool(subtitles.burn_encoder())}
+                    'subtitle_burn_available': bool(subtitles.burn_encoder()),
+                    'highlight': self.highlight.snapshot()}
 
     def start(self, source):
         with self.lock:
@@ -384,6 +387,18 @@ class Handler(BaseHTTPRequestHandler):
             self.send_file(self.project.output_subtitle, 'application/x-subrip; charset=utf-8', head,
                            download='badminton-rallies.srt')
             return
+        if route == '/highlight/source':
+            info = self.project.highlight.info
+            self.send_file(Path(info['path']) if info else None, 'video/mp4', head)
+            return
+        if route == '/highlight/export':
+            self.send_file(self.project.highlight.output, 'video/mp4', head, download='badminton-closeups.mp4')
+            return
+        if route == '/highlight/subtitles':
+            output = self.project.highlight.output
+            self.send_file(output.with_suffix('.srt') if output else None, 'application/x-subrip; charset=utf-8',
+                           head, download='badminton-closeups.srt')
+            return
         if route == '/subtitles':
             text = self.project.current_srt()
             if text is None:
@@ -429,6 +444,9 @@ class Handler(BaseHTTPRequestHandler):
                        '/api/boundary': lambda: self.project.edit_boundary(value['index'], value['start'], value['end']),
                        '/api/subtitles/generate': lambda: self.project.start_subtitles(value['language'], value.get('profile', 'distant')),
                        '/api/subtitles/save': lambda: self.project.edit_subtitles(value['cues']),
+                       '/api/highlight/analyze': lambda: self.project.highlight.start(value['filename'], value.get('force', False)),
+                       '/api/highlight/save': lambda: self.project.highlight.edit(value['events']),
+                       '/api/highlight/render': lambda: self.project.highlight.start_render(),
                        '/api/export': lambda: self.project.start_export(value['clips'], value.get('subtitle_mode', 'none'))}
             action = actions.get(self.path)
             if action is None:

@@ -15,6 +15,13 @@ let generatedSubtitles = false;
 let hadSubtitleCues = false;
 let draftSubtitles = [];
 const subtitleTrack = video.addTextTrack('subtitles', '语音字幕', 'zh');
+const closeupVideo = $('closeup-video');
+let closeupSourceKey = '';
+let closeupFilesKey = '';
+let closeupEditKey = '';
+let closeupSelected = -1;
+let closeupPreview = null;
+let closeupAnimation = null;
 
 function time(seconds, precision = false) {
   const value = Math.max(0, Number(seconds) || 0);
@@ -25,7 +32,8 @@ function time(seconds, precision = false) {
 }
 function duration() { return state.source?.duration || 0; }
 function activeClip() { return state.clips[selected]; }
-function isBusy() { return requesting || state.job.status === 'running'; }
+function isBusy() { return requesting || state.job.status === 'running' || state.highlight?.job.status === 'running'; }
+function hasRunningJob(value) { return value.job.status === 'running' || value.highlight?.job.status === 'running'; }
 function ready() { return state.analyzed && state.preview && ['ready', 'error'].includes(state.job.status); }
 function toast(message) {
   $('toast').textContent = message;
@@ -48,10 +56,11 @@ async function perform(route, payload, preferredSelection = selected) {
   try {
     const result = await request(route, payload);
     if (route === '/api/subtitles/save' || route === '/api/subtitles/generate') subtitleKey = '';
+    if (route === '/api/highlight/save') closeupEditKey = '';
     selected = preferredSelection;
     applyState(result);
     if (result.notice) toast(result.notice);
-    polling = result.job.status === 'running';
+    polling = hasRunningJob(result);
   } catch (error) { toast(error.message); }
   finally { requesting = false; updateControls(); }
 }
@@ -106,9 +115,10 @@ function updateControls() {
   $('save-status').textContent = requesting ? '正在保存…' : '编辑记录自动保存';
   drawReview();
   updateSubtitleControls();
+  updateCloseupControls();
 }
 function render() {
-  const job = state.job;
+  const job = state.highlight?.job.status === 'running' ? state.highlight.job : state.job;
   $('status-dot').className = job.status || '';
   $('status-message').textContent = job.message || '正在连接工作台…';
   $('status-message').classList.toggle('error', job.status === 'error');
@@ -137,6 +147,7 @@ function render() {
   drawList();
   drawEdit();
   drawSubtitlePanel();
+  drawCloseupPanel();
   updateControls();
   updatePlayhead();
 }
@@ -333,6 +344,225 @@ function drawSubtitleRows() {
     row.append(jump, remove); list.append(row);
   });
 }
+function closeups() { return state.highlight ?? {files: [], events: [], job: {status: 'idle'}}; }
+function selectedCloseup() { return closeups().events[closeupSelected]; }
+function closeupDuration() { return closeups().source?.duration || 0; }
+function updateCloseupControls() {
+  const data = closeups(), busy = isBusy(), item = selectedCloseup();
+  $('closeup-source').disabled = busy || !data.files.length;
+  $('analyze-closeup').disabled = busy || !data.files.length;
+  $('preview-closeup').disabled = busy || !item;
+  $('add-closeup').disabled = busy || !data.source;
+  ['closeup-start','closeup-end','closeup-zoom','closeup-x','closeup-y','pick-closeup','save-closeup','delete-closeup'].forEach(id => {
+    $(id).disabled = busy || !item;
+  });
+  $('closeup-list').querySelectorAll('input').forEach(input => { input.disabled = busy; });
+  $('render-closeups').disabled = busy || !data.events.some(event => event.enabled);
+}
+function drawCloseupPanel() {
+  const data = closeups();
+  const key = JSON.stringify(data.files);
+  if (key !== closeupFilesKey) {
+    const select = $('closeup-source');
+    const previous = select.value;
+    select.replaceChildren();
+    for (const name of data.files) {
+      const option = document.createElement('option'); option.value = option.textContent = name; select.append(option);
+    }
+    select.value = data.files.includes(previous) ? previous : data.files.includes(data.source?.name) ? data.source.name : data.files[0] || '';
+    closeupFilesKey = key;
+  }
+  $('closeup-count').textContent = data.analyzed ? `${data.events.filter(event => event.enabled).length} / ${data.events.length} 处` : '未分析';
+  $('closeup-status').textContent = data.job.message || '请选择已经导出的集锦，识别庆祝或舞动。';
+  $('closeup-status').classList.toggle('error', data.job.status === 'error');
+  $('closeup-progress').hidden = data.job.status !== 'running';
+  $('closeup-progress').value = data.job.progress || 0;
+  $('closeup-editor').hidden = !data.source;
+  $('closeup-output').hidden = !data.output;
+  $('closeup-output-path').textContent = data.output || '';
+  $('closeup-output-srt').hidden = !data.output_subtitle;
+  const source = data.source?.path || '';
+  if (source !== closeupSourceKey) {
+    stopCloseupPreview();
+    closeupSourceKey = source;
+    closeupSelected = -1;
+    closeupEditKey = '';
+    if (source) {
+      closeupVideo.src = '/highlight/source?path=' + encodeURIComponent(source);
+      $('closeup-stage').style.aspectRatio = `${data.source.width}/${data.source.height}`;
+    } else { closeupVideo.removeAttribute('src'); closeupVideo.load(); }
+  }
+  if (data.events.length) closeupSelected = Math.min(Math.max(closeupSelected, 0), data.events.length - 1);
+  else closeupSelected = -1;
+  drawCloseupList();
+  drawCloseupEdit();
+  updateCloseupTime();
+}
+function drawCloseupList() {
+  const data = closeups(), list = $('closeup-list');
+  list.replaceChildren();
+  if (!data.events.length) {
+    const empty = document.createElement('div'); empty.className = 'empty-list';
+    empty.textContent = data.job.status === 'running' ? '正在分析集锦…' : '暂无特写候选，可以从播放头手动添加。';
+    list.append(empty); return;
+  }
+  data.events.forEach((event,index) => {
+    const row = document.createElement('div'); row.className = 'closeup-row' + (index === closeupSelected ? ' selected' : '');
+    const check = document.createElement('input'); check.type = 'checkbox'; check.checked = event.enabled;
+    check.setAttribute('aria-label', `启用特写 ${index + 1}`);
+    check.addEventListener('change', () => {
+      const events = data.events.map((entry,i) => i === index ? {...entry, enabled:check.checked} : entry);
+      perform('/api/highlight/save', {events});
+    });
+    const button = document.createElement('button');
+    const range = document.createElement('span'); range.textContent = `${time(event.start,true)}–${time(event.end,true)}`;
+    const reason = document.createElement('span'); reason.className='reason'; reason.textContent = event.reason;
+    button.append(range,reason); button.addEventListener('click', () => selectCloseup(index));
+    row.append(check,button); list.append(row);
+  });
+}
+function selectCloseup(index) {
+  stopCloseupPreview();
+  closeupSelected = index;
+  closeupVideo.currentTime = selectedCloseup().start;
+  closeupEditKey = '';
+  drawCloseupList(); drawCloseupEdit(); updateCloseupControls(); updateCloseupTime();
+}
+function drawCloseupEdit() {
+  const item = selectedCloseup();
+  $('closeup-edit').hidden = !item;
+  if (!item) { $('closeup-crop').hidden = true; return; }
+  const key = JSON.stringify([closeupSourceKey,closeupSelected,item]);
+  if (key !== closeupEditKey) {
+    closeupEditKey = key;
+    $('closeup-start').value = item.start;
+    $('closeup-end').value = item.end;
+    $('closeup-zoom').value = item.zoom;
+    $('closeup-x').value = Math.round(item.x * 10000) / 100;
+    $('closeup-y').value = Math.round(item.y * 10000) / 100;
+    $('closeup-start').max = closeupDuration(); $('closeup-end').max = closeupDuration();
+  }
+  drawCloseupCrop();
+}
+function editedCloseup() {
+  const event = selectedCloseup();
+  if (!event) return null;
+  const start = $('closeup-start').valueAsNumber, end = $('closeup-end').valueAsNumber;
+  const zoom = $('closeup-zoom').valueAsNumber, x = $('closeup-x').valueAsNumber/100, y = $('closeup-y').valueAsNumber/100;
+  if (![start,end,zoom,x,y].every(Number.isFinite) || start<0 || end>closeupDuration()+.001 || end-start<.4 || zoom<1.1 || zoom>3 || x<0 || x>1 || y<0 || y>1) return null;
+  return {...event,start,end,zoom,x,y};
+}
+function closeupEdited() {
+  const saved = selectedCloseup(), current = editedCloseup();
+  return !!saved && (!current || ['start','end','zoom','x','y'].some(key => Math.abs(saved[key]-current[key]) > .00011));
+}
+function closeupCenter(event, second) {
+  const path = event.path || [];
+  if (!path.length) return [event.x,event.y];
+  const mean = [1,2].map(i => path.reduce((sum,p) => sum+p[i],0)/path.length);
+  const shift = [event.x-mean[0],event.y-mean[1]];
+  const next = path.findIndex(p => p[0] >= second);
+  let point;
+  if (next <= 0) point = next === -1 ? path[path.length-1] : path[0];
+  else {
+    const a=path[next-1],b=path[next], f=(second-a[0])/(b[0]-a[0] || 1);
+    point = [second,a[1]+(b[1]-a[1])*f,a[2]+(b[2]-a[2])*f];
+  }
+  return [1,2].map(i => Math.max(0,Math.min(1,point[i]+shift[i-1])));
+}
+function drawCloseupCrop() {
+  const item = editedCloseup();
+  $('closeup-crop').hidden = !item || !!closeupPreview;
+  if (!item || closeupPreview) return;
+  const [x,y] = closeupCenter(item,closeupVideo.currentTime);
+  const side = 100/item.zoom;
+  $('closeup-crop').style.cssText = `width:${side}%;height:${side}%;left:${Math.max(0,Math.min(100-side,x*100-side/2))}%;top:${Math.max(0,Math.min(100-side,y*100-side/2))}%`;
+}
+function updateCloseupTime() {
+  $('closeup-time').textContent = `${time(closeupVideo.currentTime,true)} / ${time(closeupDuration(),true)}`;
+  if (!closeupPreview) drawCloseupCrop();
+}
+function stopCloseupPreview() {
+  if (closeupAnimation) cancelAnimationFrame(closeupAnimation);
+  closeupAnimation = null;
+  if (closeupPreview) closeupVideo.pause();
+  closeupPreview = null;
+  closeupVideo.controls = true;
+  closeupVideo.style.transform = '';
+  $('preview-closeup').textContent = '▶ 预览特写';
+  $('closeup-pick').hidden = true;
+  drawCloseupCrop();
+}
+function animateCloseup() {
+  const event = closeupPreview;
+  if (!event) return;
+  const second = closeupVideo.currentTime;
+  if (second >= event.end || closeupVideo.ended) { stopCloseupPreview(); return; }
+  const ramp = Math.min(.38,(event.end-event.start)/3);
+  const phase = Math.max(0,Math.min(1,(second-event.start)/ramp,(event.end-second)/ramp));
+  const zoom = 1+(event.zoom-1)*(1-Math.cos(Math.PI*phase))/2;
+  let [x,y] = closeupCenter(event,second);
+  x = Math.max(.5/zoom,Math.min(1-.5/zoom,x)); y = Math.max(.5/zoom,Math.min(1-.5/zoom,y));
+  closeupVideo.style.transform = `translate(${(.5-x)*100*zoom}%,${(.5-y)*100*zoom}%) scale(${zoom})`;
+  closeupAnimation = requestAnimationFrame(animateCloseup);
+}
+closeupVideo.addEventListener('timeupdate',updateCloseupTime);
+closeupVideo.addEventListener('loadedmetadata',() => {
+  if (selectedCloseup()) closeupVideo.currentTime = selectedCloseup().start;
+  updateCloseupTime();
+});
+$('preview-closeup').addEventListener('click',async () => {
+  if (closeupPreview) { stopCloseupPreview(); return; }
+  const event = editedCloseup();
+  if (!event) { toast('请填写有效的特写时间和倍率'); return; }
+  closeupPreview = event;
+  closeupVideo.controls = false;
+  $('closeup-crop').hidden = true;
+  $('preview-closeup').textContent = '⏸ 结束预览';
+  closeupVideo.currentTime = event.start;
+  try { await closeupVideo.play(); animateCloseup(); } catch (error) { stopCloseupPreview(); toast(error.message); }
+});
+$('pick-closeup').addEventListener('click', () => {
+  stopCloseupPreview(); closeupVideo.pause(); $('closeup-pick').hidden = false;
+});
+$('closeup-pick').addEventListener('click',event => {
+  const rect = $('closeup-stage').getBoundingClientRect();
+  $('closeup-x').value = ((event.clientX-rect.left)/rect.width*100).toFixed(2);
+  $('closeup-y').value = ((event.clientY-rect.top)/rect.height*100).toFixed(2);
+  $('closeup-pick').hidden = true; drawCloseupCrop();
+});
+['closeup-start','closeup-end','closeup-zoom','closeup-x','closeup-y'].forEach(id => $(id).addEventListener('input',drawCloseupCrop));
+$('analyze-closeup').addEventListener('click',() => {
+  const filename = $('closeup-source').value;
+  const force = filename === closeups().source?.name && closeups().analyzed;
+  if (force && !confirm('重新识别将替换当前特写建议，继续吗？')) return;
+  stopCloseupPreview(); closeupVideo.pause();
+  perform('/api/highlight/analyze',{filename,force});
+});
+$('save-closeup').addEventListener('click',() => {
+  const item = editedCloseup();
+  if (!item) { toast('请填写有效的时间、倍率和中心'); return; }
+  const events = closeups().events.map((event,index) => index===closeupSelected ? item : event);
+  perform('/api/highlight/save',{events});
+});
+$('delete-closeup').addEventListener('click',() => {
+  stopCloseupPreview();
+  perform('/api/highlight/save',{events:closeups().events.filter((_,index)=>index!==closeupSelected)});
+});
+$('add-closeup').addEventListener('click',() => {
+  stopCloseupPreview();
+  const start = Math.max(0,Math.min(closeupVideo.currentTime,closeupDuration()-.4));
+  const end = Math.min(start+2.5,closeupDuration());
+  const event = {start,end,x:.5,y:.5,zoom:2.0,enabled:true,path:[],reason:'手动特写',score:0};
+  const events = [...closeups().events,event].sort((a,b)=>a.start-b.start);
+  closeupSelected = events.indexOf(event);
+  perform('/api/highlight/save',{events});
+});
+$('render-closeups').addEventListener('click',() => {
+  if (closeupEdited()) { toast('请先保存当前特写修改'); return; }
+  stopCloseupPreview(); closeupVideo.pause();
+  perform('/api/highlight/render',{});
+});
 function seek(value) {
   if (!previewKey) return;
   video.currentTime = Math.min(Math.max(0, value), duration());
@@ -516,7 +746,7 @@ async function poll() {
   try {
     const next = await request('/api/state');
     applyState(next);
-    polling = next.job.status === 'running';
+    polling = hasRunningJob(next);
   } catch (error) { $('status-message').textContent = '连接本地服务失败，正在重试…'; }
 }
 poll();

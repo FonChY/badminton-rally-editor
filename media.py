@@ -168,9 +168,8 @@ def export_video(info, clips, progress, cues=None, subtitle_mode='none', languag
                    binary=binary, cwd=working)
             rendered += length
             files.append(f"file '{name}'")
-            if include_subtitles:
-                rendered_durations.append(float(command_output(['ffprobe', '-v', 'error', '-show_entries',
-                    'format=duration', '-of', 'default=noprint_wrappers=1:nokey=1', str(working / name)])))
+            rendered_durations.append(float(command_output(['ffprobe', '-v', 'error', '-show_entries',
+                'format=duration', '-of', 'default=noprint_wrappers=1:nokey=1', str(working / name)])))
         manifest = working / 'clips.txt'
         manifest.write_text('\n'.join(files) + '\n')
         progress(.98, '正在拼接片段')
@@ -192,4 +191,8 @@ def export_video(info, clips, progress, cues=None, subtitle_mode='none', languag
         shutil.move(working / 'result.mp4', output_path)
         if include_subtitles:
             shutil.move(srt, output_path.with_suffix('.srt'))
+    # Record the exact concatenated time axis for later close-up analysis.
+    output_cache = cache_for(probe(output_path))
+    atomic_json(output_cache / 'rally-timeline.json', {'cuts': [round(sum(rendered_durations[:index]), 3)
+                for index in range(1, len(rendered_durations))]})
     return output_path
